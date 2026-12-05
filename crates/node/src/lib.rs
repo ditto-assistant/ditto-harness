@@ -22,6 +22,9 @@ use ditto_harness::chat::{
 };
 use ditto_harness::db::{Db, EMBEDDING_DIMS};
 use ditto_harness::dream::{DreamOptions, Dreamer};
+use ditto_harness::local_models::{
+    LocalModelManifest, LocalModelResolver, LocalRuntimeOptions, ALLOWED_OPEN_WEIGHT_LICENSES,
+};
 use ditto_harness::memory::{
     CompositeSearchRequest, SaveMemoryRequest, SearchMemoriesRequest, SearchSubjectsRequest, Store,
     StoreOptions, SubjectInput,
@@ -39,6 +42,100 @@ use ditto_harness::types::{
 #[napi]
 pub fn harness_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Returns the strict permissive open-weight SPDX license allowlist accepted by
+/// `LocalModelManifest`.
+#[napi]
+pub fn allowed_open_weight_licenses() -> Vec<String> {
+    ALLOWED_OPEN_WEIGHT_LICENSES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Result of [`validate_local_model_manifest`].
+#[napi(object)]
+pub struct LocalModelManifestValidation {
+    /// True when the manifest JSON parsed and passed every contract invariant.
+    pub valid: bool,
+    /// Human-readable validation failures (empty when `valid` is true).
+    pub errors: Vec<String>,
+    /// Parsed manifest JSON when valid (or when JSON deserialized before semantic checks).
+    pub manifest: Option<Value>,
+}
+
+/// Result of [`verify_local_model_artifact`].
+#[napi(object)]
+pub struct ArtifactVerificationResult {
+    pub path: String,
+    pub expected_sha256: String,
+    pub actual_sha256: String,
+    pub bytes: f64,
+    pub verified: bool,
+}
+
+/// Parses and validates a `LocalModelManifest` JSON string without throwing on
+/// schema or policy violations; inspect `valid` and `errors`.
+#[napi]
+pub fn validate_local_model_manifest(manifest_json: String) -> LocalModelManifestValidation {
+    let report = LocalModelManifest::validate_json_str(&manifest_json);
+    let manifest = report
+        .manifest
+        .as_ref()
+        .and_then(|m| serde_json::to_value(m).ok());
+    LocalModelManifestValidation {
+        valid: report.valid,
+        errors: report.errors,
+        manifest,
+    }
+}
+
+/// Loads and validates a `LocalModelManifest` JSON file from disk. When
+/// `artifactPath` is provided, also verifies the local artifact file's SHA-256
+/// digest against `manifest.sha256` on a background thread before returning the
+/// manifest JSON.
+#[napi]
+pub async fn load_local_model_manifest(
+    manifest_path: String,
+    artifact_path: Option<String>,
+) -> Result<Value> {
+    let manifest = tokio::task::spawn_blocking(move || {
+        let manifest = LocalModelManifest::load(&manifest_path)?;
+        if let Some(artifact) = artifact_path.filter(|s| !s.is_empty()) {
+            manifest.verify_artifact_file(&artifact)?;
+        }
+        Ok::<LocalModelManifest, ditto_harness::types::Error>(manifest)
+    })
+    .await
+    .map_err(|err| js_err(format!("load_local_model_manifest task failed: {err}")))?
+    .map_err(js_err)?;
+    to_json(&manifest)
+}
+
+/// Asynchronously validates a `LocalModelManifest` file and verifies that
+/// `artifactPath` matches `manifest.sha256` on a background thread so large
+/// GGUF/MLX weights do not block the Node.js event loop.
+#[napi]
+pub async fn verify_local_model_artifact(
+    manifest_path: String,
+    artifact_path: String,
+) -> Result<ArtifactVerificationResult> {
+    let verification = tokio::task::spawn_blocking(move || {
+        let manifest = LocalModelManifest::load(&manifest_path)?;
+        manifest.verify_artifact_file(&artifact_path)
+    })
+    .await
+    .map_err(|err| js_err(format!("verify_local_model_artifact task failed: {err}")))?
+    .map_err(js_err)?;
+
+    Ok(ArtifactVerificationResult {
+        path: verification.path,
+        expected_sha256: verification.expected_sha256,
+        actual_sha256: verification.actual_sha256,
+        bytes: verification.bytes as f64,
+        verified: verification.verified,
+    })
 }
 
 fn js_err(err: impl std::fmt::Display) -> NapiError {
@@ -157,6 +254,14 @@ pub struct OpenOptions {
     /// Optional path to a binary `MlpPredictor` weight artifact used for
     /// learned V2 composite ranking.
     pub mlp_weights_path: Option<String>,
+    /// Optional path to a validated SN118 `LocalModelManifest` JSON file
+    /// (`context_packet`, `reranker`, or `extractor`) wired into composite
+    /// retrieval / context-packet building.
+    pub context_model_manifest_path: Option<String>,
+    /// Optional local server base URL override for `contextModelManifestPath`.
+    pub context_model_base_url: Option<String>,
+    /// Optional local weights file path to SHA-256 verify for `contextModelManifestPath`.
+    pub context_model_artifact_path: Option<String>,
 }
 
 /// Options for [`Harness::search_memories`], [`Harness::search_composite_memories`],
@@ -435,12 +540,36 @@ impl Harness {
         };
         let mlp_loaded = predictor.is_some();
         let db = Db::open(&db_path).await.map_err(js_err)?;
-        let store = Arc::new(Store::new(StoreOptions {
+        let mut store = Store::new(StoreOptions {
             db: Arc::new(db),
             embedder: Arc::clone(&embedder),
             predictor,
             reranker: None,
-        }));
+        });
+        if let Some(manifest_path) = opts.context_model_manifest_path.filter(|s| !s.is_empty()) {
+            let base_url = opts.context_model_base_url.filter(|s| !s.is_empty());
+            let artifact_path = opts
+                .context_model_artifact_path
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let resolved = tokio::task::spawn_blocking(move || {
+                LocalModelResolver::resolve_from_file(
+                    &manifest_path,
+                    LocalRuntimeOptions {
+                        base_url,
+                        artifact_path,
+                        ..LocalRuntimeOptions::default()
+                    },
+                )
+            })
+            .await
+            .map_err(|err| js_err(format!("resolve local model manifest task failed: {err}")))?
+            .map_err(js_err)?;
+            let budget = resolved.budget_tokens;
+            let provider = resolved.build_context_packet_provider().map_err(js_err)?;
+            store = store.with_context_packet_provider(provider, budget);
+        }
+        let store = Arc::new(store);
         Ok(Harness {
             store,
             embedder,

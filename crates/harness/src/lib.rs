@@ -7,6 +7,7 @@ pub mod agent;
 pub mod chat;
 pub mod db;
 pub mod dream;
+pub mod local_models;
 pub mod memory;
 pub mod models;
 pub mod retrieval;

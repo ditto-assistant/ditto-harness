@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use crate::db::{
     Db, MemoryPairRow, SearchMemoriesBySubjectParams, SubjectRow, UpsertSubjectParams,
 };
+use crate::local_models::{
+    pack_memories_under_budget, ContextPacket, ContextPacketProvider, ContextPacketRequest,
+    ContextPacketReranker, LocalModelManifest, LocalModelResolver, LocalRuntimeOptions,
+};
 use crate::retrieval::{self, Variant, WeightPredictor};
 use crate::types::{
     EmbedRequest, EmbedResponse, Embedder, Error, Memory, Result, RetrievalMetadata, Subject,
@@ -46,6 +50,7 @@ pub struct Store {
     embedder: Arc<dyn Embedder>,
     predictor: Option<Arc<dyn WeightPredictor>>,
     reranker: Option<Arc<dyn retrieval::Reranker>>,
+    context_packet_provider: Option<Arc<dyn ContextPacketProvider>>,
 }
 
 /// Constructor options for [`Store::new`].
@@ -189,7 +194,141 @@ impl Store {
             embedder: opts.embedder,
             predictor: opts.predictor,
             reranker: opts.reranker,
+            context_packet_provider: None,
         }
+    }
+
+    /// Attaches a second-stage [`retrieval::Reranker`] to this store.
+    pub fn with_reranker(mut self, reranker: Arc<dyn retrieval::Reranker>) -> Store {
+        self.reranker = Some(reranker);
+        self
+    }
+
+    /// Attaches a [`ContextPacketProvider`] to this store and wires it into the
+    /// second-stage [`retrieval::Reranker`] slot via [`ContextPacketReranker`].
+    pub fn with_context_packet_provider(
+        mut self,
+        provider: Arc<dyn ContextPacketProvider>,
+        budget_tokens: usize,
+    ) -> Store {
+        self.reranker = Some(Arc::new(ContextPacketReranker::new(
+            Arc::clone(&provider),
+            budget_tokens,
+        )));
+        self.context_packet_provider = Some(provider);
+        self
+    }
+
+    /// Resolves a validated [`LocalModelManifest`] (context_packet, reranker,
+    /// or extractor role) and plugs it directly into this store's retrieval and
+    /// context-packet seam with zero additional glue code.
+    pub fn with_local_model_manifest(
+        self,
+        manifest: LocalModelManifest,
+        opts: LocalRuntimeOptions,
+    ) -> Result<Store> {
+        let resolved = LocalModelResolver::resolve(manifest, opts)?;
+        let budget = resolved.budget_tokens;
+        let provider = resolved.build_context_packet_provider()?;
+        Ok(self.with_context_packet_provider(provider, budget))
+    }
+
+    /// Retrieves a composite candidate pool and builds a budgeted
+    /// [`ContextPacket`] using the configured [`ContextPacketProvider`] (or
+    /// deterministic composite-order budget packing when none is configured).
+    pub async fn build_context_packet(
+        &self,
+        mut req: CompositeSearchRequest,
+        budget_tokens: usize,
+    ) -> Result<ContextPacket> {
+        if req.kg_id.is_empty() {
+            req.kg_id = crate::types::kg_id(&req.user_id);
+        }
+        let requested_limit = if req.limit == 0 {
+            DEFAULT_SEARCH_LIMIT
+        } else {
+            req.limit
+        };
+        let pool_limit = retrieval::RERANK_POOL_SIZE.max(requested_limit);
+        if req.candidate_pool_size == 0 {
+            req.candidate_pool_size = retrieval::default_candidate_pool_size(pool_limit);
+        }
+
+        let embed_resp = self.embed_texts(std::slice::from_ref(&req.query)).await?;
+        let embedding = embedding_at(&embed_resp, 0).ok_or_else(|| {
+            Error::InvalidArgument(
+                "embedder returned no embedding for the context-packet query".to_string(),
+            )
+        })?;
+        let (weights, _intent) = self
+            .predict_weights(&req.query, &embedding, &req.session_id)
+            .await?;
+
+        let results = retrieval::composite_retrieve(
+            &self.db,
+            retrieval::CompositeParams {
+                embedding,
+                user_id: req.user_id.clone(),
+                kg_id: req.kg_id.clone(),
+                session_id: req.session_id.clone(),
+                current_session_id: req.session_id.clone(),
+                min_timestamp: None,
+                limit: pool_limit,
+                candidate_pool_size: req.candidate_pool_size,
+                exclude_pair_ids: req.exclude_pair_ids.clone(),
+                weights,
+                variant: req.variant,
+                request_path: req.request_path.clone(),
+                query: req.query.clone(),
+                log_event: req.log_event,
+            },
+        )
+        .await?;
+
+        let pair_ids: Vec<String> = results.iter().map(|r| r.pair_id.clone()).collect();
+        let score_by_id: std::collections::HashMap<&str, &retrieval::CompositeMemory> =
+            results.iter().map(|r| (r.pair_id.as_str(), r)).collect();
+        let mut candidates = self
+            .fetch_memories(FetchMemoriesRequest {
+                user_id: req.user_id.clone(),
+                pair_ids,
+            })
+            .await?;
+        for mem in &mut candidates {
+            if let Some(score) = score_by_id.get(mem.id.as_str()) {
+                mem.similarity = score.cosine_similarity;
+                mem.recency_score = score.recency_score;
+                mem.frequency_score = score.frequency_score;
+                mem.composite_score = score.composite_score;
+                mem.recency_exp = score.recency_exp;
+                mem.subject_sem_match = score.subject_sem_match;
+                mem.session_continuity = score.session_continuity;
+                mem.neighbor_density = score.neighbor_density;
+            }
+        }
+
+        if let Some(provider) = &self.context_packet_provider {
+            return provider
+                .build_packet(ContextPacketRequest {
+                    query: req.query,
+                    candidates,
+                    max_items: requested_limit,
+                    budget_tokens: if budget_tokens == 0 {
+                        usize::MAX
+                    } else {
+                        budget_tokens
+                    },
+                })
+                .await;
+        }
+
+        let (memories, estimated_tokens) =
+            pack_memories_under_budget(candidates, requested_limit, budget_tokens);
+        Ok(ContextPacket {
+            memories,
+            estimated_tokens,
+            ..ContextPacket::default()
+        })
     }
 
     /// Raw db access for sibling modules (chat/dream/retrieval glue).

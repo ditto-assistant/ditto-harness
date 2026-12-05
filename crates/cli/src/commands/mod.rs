@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod dream;
+pub mod model;
 pub mod search;
 pub mod seed;
 pub mod subjects;

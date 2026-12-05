@@ -10,12 +10,20 @@
 //
 // Run: node smoke.mjs
 
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
-import { Harness, harnessVersion } from "./index.js";
+import {
+  Harness,
+  allowedOpenWeightLicenses,
+  harnessVersion,
+  loadLocalModelManifest,
+  validateLocalModelManifest,
+  verifyLocalModelArtifact,
+} from "./index.js";
 
 const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL ?? "http://localhost:11434";
 const EMBED_MODEL = "embeddinggemma";
@@ -315,6 +323,72 @@ try {
   assert.equal(stub.seen.chatRequests.length, 1);
   assert.equal(stub.seen.chatRequests[0].body.model, "mlx-community/Qwen3-8B-4bit");
   console.log(`openai-compatible embed + run ok: "${runResult.response}"`);
+
+  // Local model manifest validation, license allowlist, loading, and SHA-256 verification.
+  const licenses = allowedOpenWeightLicenses();
+  assert.ok(licenses.includes("Apache-2.0") && licenses.includes("MIT"));
+
+  const artifactPath = join(dir, "cpm-q8.gguf");
+  const artifactBytes = Buffer.from("sn118-cpm-q8-smoke-weights");
+  writeFileSync(artifactPath, artifactBytes);
+  const artifactSha = createHash("sha256").update(artifactBytes).digest("hex");
+
+  const validManifest = {
+    schema_version: "ditto-local-model-manifest-v1",
+    model_id: "ditto-sn118/cpm-qwen3.5-0.8b-e14-q8",
+    sn118_epoch: 14,
+    hf_repo: "heyditto/sn118-cpm-qwen3.5-0.8b-e14",
+    revision: "2fc06364715b9c0f3f7b0a5e8c2d9a1e4b6f8c0d",
+    role: "context_packet",
+    format: "gguf",
+    sha256: artifactSha,
+    quantization: "Q8_0",
+    context_window: 16384,
+    memory_mb_estimate: 1400,
+    license: "Apache-2.0",
+  };
+
+  const okReport = validateLocalModelManifest(JSON.stringify(validManifest));
+  assert.equal(okReport.valid, true, `unexpected errors: ${okReport.errors.join("; ")}`);
+
+  const badLicense = validateLocalModelManifest(
+    JSON.stringify({ ...validManifest, license: "AGPL-3.0" })
+  );
+  assert.equal(badLicense.valid, false, "AGPL-3.0 must be rejected");
+  assert.ok(badLicense.errors.some((e) => e.includes("allowlist")));
+
+  const badRev = validateLocalModelManifest(
+    JSON.stringify({ ...validManifest, revision: "main" })
+  );
+  assert.equal(badRev.valid, false, "branch revision must be rejected");
+
+  const manifestPath = join(dir, "manifest.json");
+  writeFileSync(manifestPath, JSON.stringify(validManifest, null, 2));
+  const loaded = await loadLocalModelManifest(manifestPath, artifactPath);
+  assert.equal(loaded.model_id, validManifest.model_id);
+
+  const verified = await verifyLocalModelArtifact(manifestPath, artifactPath);
+  assert.equal(verified.verified, true);
+  assert.equal(verified.actualSha256, artifactSha);
+
+  // Tampered weights must fail SHA-256 verification.
+  const tamperedPath = join(dir, "tampered.gguf");
+  writeFileSync(tamperedPath, Buffer.from("tampered-bytes"));
+  await assert.rejects(
+    () => verifyLocalModelArtifact(manifestPath, tamperedPath),
+    /SHA-256 mismatch/
+  );
+
+  // Opening a Harness with a validated context-packet manifest wires it with zero code changes.
+  const manifestDbPath = join(dir, "manifest-wired.db");
+  const wired = await Harness.open(manifestDbPath, {
+    embedder: "hash",
+    contextModelManifestPath: manifestPath,
+    contextModelArtifactPath: artifactPath,
+    contextModelBaseUrl: "http://127.0.0.1:8080/v1",
+  });
+  await wired.seedUser("manifest-user");
+  console.log(`local model manifest & SHA-256 verification ok: ${loaded.model_id}`);
 
   console.log("smoke test passed");
 } catch (err) {

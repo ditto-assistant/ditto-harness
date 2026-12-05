@@ -44,6 +44,19 @@ pub struct Common {
     /// Base URL override for the provider endpoint.
     #[arg(long, global = true)]
     pub base_url: Option<String>,
+
+    /// Path to a validated SN118 LocalModelManifest JSON file (context_packet,
+    /// reranker, or extractor) wired into memory retrieval.
+    #[arg(long, global = true)]
+    pub context_manifest: Option<PathBuf>,
+
+    /// Local runtime base URL override for `--context-manifest`.
+    #[arg(long, global = true)]
+    pub context_base_url: Option<String>,
+
+    /// Local artifact file path to SHA-256 verify for `--context-manifest`.
+    #[arg(long, global = true)]
+    pub context_artifact: Option<PathBuf>,
 }
 
 #[derive(Debug, Parser)]
@@ -96,6 +109,44 @@ enum Command {
         #[arg(long)]
         message: String,
     },
+    /// Validate and inspect SN118 local open-weight model manifests.
+    Model {
+        #[command(subcommand)]
+        action: ModelCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Validate a LocalModelManifest JSON file and optionally verify its
+    /// artifact SHA-256 digest.
+    Validate {
+        /// Path to the LocalModelManifest JSON file.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Optional path to the local weights file for SHA-256 verification.
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and resolve a LocalModelManifest into its local server runtime
+    /// configuration (Ollama or OpenAI-compatible).
+    Inspect {
+        /// Path to the LocalModelManifest JSON file.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Optional local runtime base URL override.
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Optional path to the local weights file for SHA-256 verification.
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -118,5 +169,20 @@ async fn main() -> anyhow::Result<()> {
             commands::subjects::run(&cli.common, &query, top_k).await
         }
         Command::Chat { message } => commands::chat::run(&cli.common, &message).await,
+        Command::Model { action } => match action {
+            ModelCommand::Validate {
+                manifest,
+                artifact,
+                json,
+            } => commands::model::validate(&manifest, artifact.as_deref(), json),
+            ModelCommand::Inspect {
+                manifest,
+                base_url,
+                artifact,
+                json,
+            } => {
+                commands::model::inspect(&manifest, base_url.as_deref(), artifact.as_deref(), json)
+            }
+        },
     }
 }
