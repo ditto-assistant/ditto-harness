@@ -121,7 +121,11 @@ async function startLocalOpenAiStub() {
   return {
     baseUrl: `http://127.0.0.1:${port}/v1`,
     seen,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      }),
   };
 }
 

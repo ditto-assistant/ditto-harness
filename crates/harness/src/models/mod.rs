@@ -726,7 +726,7 @@ struct OpenAiEmbedRequestBody<'a> {
 #[derive(Deserialize)]
 struct OpenAiEmbedDatum {
     #[serde(default)]
-    index: usize,
+    index: Option<usize>,
     embedding: Vec<f32>,
 }
 
@@ -800,17 +800,27 @@ impl Embedder for OpenAiCompatEmbedder {
                 req.texts.len()
             )));
         }
-        parsed.data.sort_by_key(|d| d.index);
-        if parsed
-            .data
-            .iter()
-            .enumerate()
-            .any(|(expected, datum)| datum.index != expected)
-        {
+        let any_indexed = parsed.data.iter().any(|d| d.index.is_some());
+        let all_indexed = parsed.data.iter().all(|d| d.index.is_some());
+        if any_indexed && !all_indexed {
             return Err(Error::Embedding(format!(
-                "openai-compatible embed returned duplicate or out-of-range indices for {} texts",
+                "openai-compatible embed returned partially indexed data for {} texts",
                 req.texts.len()
             )));
+        }
+        if all_indexed {
+            parsed.data.sort_by_key(|d| d.index.unwrap_or(usize::MAX));
+            if parsed
+                .data
+                .iter()
+                .enumerate()
+                .any(|(expected, datum)| datum.index != Some(expected))
+            {
+                return Err(Error::Embedding(format!(
+                    "openai-compatible embed returned duplicate or out-of-range indices for {} texts",
+                    req.texts.len()
+                )));
+            }
         }
         let mut embeddings = Vec::with_capacity(parsed.data.len());
         for datum in parsed.data {
@@ -1570,6 +1580,75 @@ mod tests {
             .await
             .expect_err("must reject wrong dims");
         assert!(err.to_string().contains("3-dim"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embedder_accepts_omitted_indices_and_rejects_mixed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(body: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            });
+            base_url
+        }
+
+        let mut v0 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+        v0[0] = 1.0;
+        let mut v1 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+        v1[1] = 1.0;
+
+        // Omitted indices preserve server response order.
+        let unindexed_url = serve_once(
+            json!({
+                "data": [
+                    {"embedding": v0},
+                    {"embedding": v1}
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let embedder = OpenAiCompatEmbedder::new(&unindexed_url, "nomic-embed-text");
+        let resp = embedder
+            .embed(EmbedRequest {
+                texts: vec!["first".into(), "second".into()],
+            })
+            .await
+            .expect("omitted indices must preserve order");
+        assert_eq!(resp.embeddings.len(), 2);
+        assert_eq!(resp.embeddings[0][0], 1.0);
+        assert_eq!(resp.embeddings[1][1], 1.0);
+
+        // Mixed indexed/unindexed responses are rejected.
+        let mixed_url = serve_once(
+            json!({
+                "data": [
+                    {"index": 0, "embedding": v0},
+                    {"embedding": v1}
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let err = OpenAiCompatEmbedder::new(&mixed_url, "nomic-embed-text")
+            .embed(EmbedRequest {
+                texts: vec!["first".into(), "second".into()],
+            })
+            .await
+            .expect_err("mixed indices must fail");
+        assert!(err.to_string().contains("partially indexed"), "{err}");
     }
 
     #[tokio::test]

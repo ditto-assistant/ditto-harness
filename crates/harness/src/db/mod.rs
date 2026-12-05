@@ -490,57 +490,37 @@ impl Db {
     /// scoped to one user.
     pub async fn stats(&self, user_id: Option<&str>) -> Result<DbStats> {
         let conn = self.connection()?;
-        let (memory_pairs, subjects, subject_links) = match user_id {
+        let (sql, args): (&str, Vec<turso::Value>) = match user_id {
             Some(uid) => (
-                count_rows(
-                    &conn,
-                    "SELECT COUNT(*) FROM memory_pairs WHERE user_id = ?",
-                    Some(uid),
-                )
-                .await?,
-                count_rows(
-                    &conn,
-                    "SELECT COUNT(*) FROM subjects WHERE user_id = ?",
-                    Some(uid),
-                )
-                .await?,
-                count_rows(
-                    &conn,
-                    "SELECT COUNT(*) FROM subject_memory_pair_links WHERE user_id = ?",
-                    Some(uid),
-                )
-                .await?,
+                "SELECT
+                    (SELECT COUNT(*) FROM memory_pairs WHERE user_id = ?) AS memory_pairs,
+                    (SELECT COUNT(*) FROM subjects WHERE user_id = ?) AS subjects,
+                    (SELECT COUNT(*) FROM subject_memory_pair_links WHERE user_id = ?) AS subject_links",
+                vec![
+                    turso::Value::Text(uid.to_string()),
+                    turso::Value::Text(uid.to_string()),
+                    turso::Value::Text(uid.to_string()),
+                ],
             ),
             None => (
-                count_rows(&conn, "SELECT COUNT(*) FROM memory_pairs", None).await?,
-                count_rows(&conn, "SELECT COUNT(*) FROM subjects", None).await?,
-                count_rows(
-                    &conn,
-                    "SELECT COUNT(*) FROM subject_memory_pair_links",
-                    None,
-                )
-                .await?,
+                "SELECT
+                    (SELECT COUNT(*) FROM memory_pairs) AS memory_pairs,
+                    (SELECT COUNT(*) FROM subjects) AS subjects,
+                    (SELECT COUNT(*) FROM subject_memory_pair_links) AS subject_links",
+                Vec::new(),
             ),
         };
+        let mut rows = conn.query(sql, args).await?;
+        let Some(row) = rows.next().await? else {
+            return Err(Error::Other("stats query returned no rows".to_string()));
+        };
+        let (memory_pairs, subjects, subject_links) =
+            (get_i64(&row, 0)?, get_i64(&row, 1)?, get_i64(&row, 2)?);
         Ok(DbStats {
             memory_pairs,
             subjects,
             subject_links,
         })
-    }
-}
-
-async fn count_rows(conn: &turso::Connection, sql: &str, uid: Option<&str>) -> Result<i64> {
-    let mut rows = match uid {
-        Some(u) => {
-            conn.query(sql, (turso::Value::Text(u.to_string()),))
-                .await?
-        }
-        None => conn.query(sql, ()).await?,
-    };
-    match rows.next().await? {
-        Some(row) => get_i64(&row, 0),
-        None => Ok(0),
     }
 }
 
