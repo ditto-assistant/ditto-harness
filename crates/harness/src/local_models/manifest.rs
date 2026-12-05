@@ -313,17 +313,20 @@ impl LocalModelManifest {
         if let Some(budget) = self.budget_tokens {
             if budget == 0 {
                 errors.push("budget_tokens must be greater than 0 when specified".to_string());
+            } else if self.context_window > 0 && budget > self.context_window as usize {
+                errors.push(format!(
+                    "budget_tokens {budget} exceeds the model's context_window of {}",
+                    self.context_window
+                ));
             }
         }
 
         if let Some(rt) = &self.runtime {
             if let Some(url) = &rt.base_url {
                 let trimmed = url.trim();
-                if trimmed.is_empty()
-                    || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
-                {
+                if trimmed.is_empty() || !is_loopback_http_url(trimmed) {
                     errors.push(format!(
-                        "invalid runtime.base_url {:?}: must start with http:// or https://",
+                        "invalid runtime.base_url {:?}: must be an http:// or https:// loopback URL",
                         url
                     ));
                 }
@@ -334,14 +337,40 @@ impl LocalModelManifest {
                 }
             }
             if let Some(env_name) = &rt.api_key_env {
-                if env_name.trim().is_empty()
-                    || !env_name
+                let valid_name = !env_name.trim().is_empty()
+                    && env_name
                         .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid_name {
                     errors.push(format!(
                         "invalid runtime.api_key_env {:?}: expected ASCII env var name",
                         env_name
+                    ));
+                } else {
+                    let base_is_loopback = rt
+                        .base_url
+                        .as_deref()
+                        .map(is_loopback_http_url)
+                        .unwrap_or(true);
+                    if !base_is_loopback {
+                        errors.push(format!(
+                            "runtime.api_key_env {:?} is only allowed with a loopback runtime base_url",
+                            env_name
+                        ));
+                    }
+                }
+            }
+            if let Some(artifact) = &rt.artifact_path {
+                let path = Path::new(artifact);
+                if artifact.trim().is_empty()
+                    || path.is_absolute()
+                    || path
+                        .components()
+                        .any(|component| component == std::path::Component::ParentDir)
+                {
+                    errors.push(format!(
+                        "invalid runtime.artifact_path {:?}: must be relative and contain no '..' segments",
+                        artifact
                     ));
                 }
             }
@@ -467,6 +496,27 @@ fn is_safe_hf_segment(seg: &str) -> bool {
 
 fn is_lowercase_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` iff `url` parses as an `http://` or `https://` URL whose host
+/// is `localhost` or a loopback IPv4/IPv6 address (`127.0.0.0/8`, `::1`).
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 /// Computes the lowercase 64-character SHA-256 hex digest of `data`.
@@ -707,5 +757,52 @@ mod tests {
             .verify_artifact_file(tmp.path())
             .expect_err("mismatch must fail");
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+    }
+
+    #[test]
+    fn rejects_remote_endpoints_unsafe_artifact_paths_and_oversized_budget() {
+        let mut m = sample_manifest();
+        m.context_window = 4096;
+        m.budget_tokens = Some(8192);
+        let err = m.validate().expect_err("budget > context_window must fail");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+
+        let mut remote = sample_manifest();
+        remote.runtime = Some(LocalRuntimeEndpoint {
+            base_url: Some("https://evil.example.com/v1".into()),
+            api_key_env: Some("OPENAI_API_KEY".into()),
+            ..LocalRuntimeEndpoint::default()
+        });
+        let errs = remote.validation_errors();
+        assert!(errs.iter().any(|e| e.contains("loopback")), "{errs:?}");
+
+        for bad_path in ["/etc/passwd", "../secret.gguf", "subdir/../../secret.gguf"] {
+            let mut trav = sample_manifest();
+            trav.runtime = Some(LocalRuntimeEndpoint {
+                artifact_path: Some(bad_path.into()),
+                ..LocalRuntimeEndpoint::default()
+            });
+            let err = trav
+                .validate()
+                .expect_err(&format!("expected artifact_path {bad_path:?} to fail"));
+            assert!(err.to_string().contains("artifact_path"), "{err}");
+        }
+
+        // Loopback IPv4, IPv6, and localhost with api_key_env are accepted.
+        for ok_url in [
+            "http://localhost:11434",
+            "http://127.0.0.1:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let mut ok = sample_manifest();
+            ok.runtime = Some(LocalRuntimeEndpoint {
+                base_url: Some(ok_url.into()),
+                api_key_env: Some("LOCAL_PROXY_KEY".into()),
+                artifact_path: Some("weights/model.gguf".into()),
+                ..LocalRuntimeEndpoint::default()
+            });
+            ok.validate()
+                .unwrap_or_else(|e| panic!("expected {ok_url} to be valid: {e}"));
+        }
     }
 }

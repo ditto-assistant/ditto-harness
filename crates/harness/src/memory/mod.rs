@@ -249,11 +249,7 @@ impl Store {
         } else {
             req.limit
         };
-        let pool_limit = if self.context_packet_provider.is_some() {
-            retrieval::RERANK_POOL_SIZE.max(requested_limit)
-        } else {
-            requested_limit
-        };
+        let pool_limit = retrieval::RERANK_POOL_SIZE.max(requested_limit);
         if req.candidate_pool_size == 0 {
             req.candidate_pool_size = retrieval::default_candidate_pool_size(pool_limit);
         }

@@ -364,7 +364,7 @@ try {
 
   const manifestPath = join(dir, "manifest.json");
   writeFileSync(manifestPath, JSON.stringify(validManifest, null, 2));
-  const loaded = loadLocalModelManifest(manifestPath, artifactPath);
+  const loaded = await loadLocalModelManifest(manifestPath, artifactPath);
   assert.equal(loaded.model_id, validManifest.model_id);
 
   const verified = await verifyLocalModelArtifact(manifestPath, artifactPath);

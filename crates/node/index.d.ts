@@ -112,9 +112,10 @@ export declare function harnessVersion(): string
 /**
  * Loads and validates a `LocalModelManifest` JSON file from disk. When
  * `artifactPath` is provided, also verifies the local artifact file's SHA-256
- * digest against `manifest.sha256` before returning the manifest JSON.
+ * digest against `manifest.sha256` on a background thread before returning the
+ * manifest JSON.
  */
-export declare function loadLocalModelManifest(manifestPath: string, artifactPath?: string | undefined | null): any
+export declare function loadLocalModelManifest(manifestPath: string, artifactPath?: string | undefined | null): Promise<any>
 
 /** Result of [`validate_local_model_manifest`]. */
 export interface LocalModelManifestValidation {

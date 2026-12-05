@@ -93,16 +93,23 @@ pub fn validate_local_model_manifest(manifest_json: String) -> LocalModelManifes
 
 /// Loads and validates a `LocalModelManifest` JSON file from disk. When
 /// `artifactPath` is provided, also verifies the local artifact file's SHA-256
-/// digest against `manifest.sha256` before returning the manifest JSON.
+/// digest against `manifest.sha256` on a background thread before returning the
+/// manifest JSON.
 #[napi]
-pub fn load_local_model_manifest(
+pub async fn load_local_model_manifest(
     manifest_path: String,
     artifact_path: Option<String>,
 ) -> Result<Value> {
-    let manifest = LocalModelManifest::load(&manifest_path).map_err(js_err)?;
-    if let Some(artifact) = artifact_path.filter(|s| !s.is_empty()) {
-        manifest.verify_artifact_file(&artifact).map_err(js_err)?;
-    }
+    let manifest = tokio::task::spawn_blocking(move || {
+        let manifest = LocalModelManifest::load(&manifest_path)?;
+        if let Some(artifact) = artifact_path.filter(|s| !s.is_empty()) {
+            manifest.verify_artifact_file(&artifact)?;
+        }
+        Ok::<LocalModelManifest, ditto_harness::types::Error>(manifest)
+    })
+    .await
+    .map_err(|err| js_err(format!("load_local_model_manifest task failed: {err}")))?
+    .map_err(js_err)?;
     to_json(&manifest)
 }
 

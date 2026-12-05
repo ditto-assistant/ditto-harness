@@ -44,14 +44,17 @@ pub(crate) async fn open_store(common: &Common) -> anyhow::Result<Arc<Store>> {
         reranker: None,
     });
     if let Some(manifest_path) = &common.context_manifest {
-        let resolved = LocalModelResolver::resolve_from_file(
-            manifest_path,
-            LocalRuntimeOptions {
-                base_url: common.context_base_url.clone(),
-                artifact_path: common.context_artifact.clone(),
-                ..LocalRuntimeOptions::default()
-            },
-        )
+        let manifest_path_owned = manifest_path.clone();
+        let runtime_opts = LocalRuntimeOptions {
+            base_url: common.context_base_url.clone(),
+            artifact_path: common.context_artifact.clone(),
+            ..LocalRuntimeOptions::default()
+        };
+        let resolved = tokio::task::spawn_blocking(move || {
+            LocalModelResolver::resolve_from_file(&manifest_path_owned, runtime_opts)
+        })
+        .await
+        .context("local context-packet manifest loader task panicked")?
         .with_context(|| {
             format!(
                 "load local context-packet manifest {}",

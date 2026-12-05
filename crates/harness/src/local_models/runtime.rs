@@ -46,7 +46,7 @@ pub enum LocalRuntimeBackend {
     OpenAiCompatible {
         base_url: String,
         model: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing)]
         api_key: Option<String>,
     },
 }
@@ -222,10 +222,15 @@ impl LocalModelResolver {
             })
             .unwrap_or_else(|| manifest.model_id.clone());
 
-        let configured_base_url = opts.base_url.filter(|s| !s.trim().is_empty()).or_else(|| {
-            rt.and_then(|r| r.base_url.clone())
-                .filter(|s| !s.trim().is_empty())
-        });
+        let configured_base_url = opts
+            .base_url
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                rt.and_then(|r| r.base_url.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            });
 
         let api_key = opts.api_key.filter(|k| !k.is_empty()).or_else(|| {
             rt.and_then(|r| r.api_key_env.as_deref())
@@ -294,9 +299,9 @@ impl LocalModelResolver {
 
 fn validate_http_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+    if !super::manifest::is_loopback_http_url(trimmed) {
         return Err(Error::InvalidArgument(format!(
-            "invalid local runtime base_url {url:?}: must start with http:// or https://"
+            "invalid local runtime base_url {url:?}: must be an http:// or https:// loopback URL (localhost, 127.0.0.1, or [::1])"
         )));
     }
     Ok(())
@@ -1162,5 +1167,51 @@ mod tests {
         let err = LocalModelResolver::resolve(onnx_manifest, LocalRuntimeOptions::default())
             .expect_err("onnx without base_url must error");
         assert!(err.to_string().contains("onnx"), "{err}");
+    }
+
+    #[test]
+    fn resolver_trims_base_url_rejects_remote_override_and_skips_serializing_api_key() {
+        let manifest = test_manifest(
+            LocalModelFormat::OpenAiCompatible,
+            LocalModelRole::ContextPacket,
+        );
+
+        // Remote caller override is rejected before sending private context.
+        let err = LocalModelResolver::resolve(
+            manifest.clone(),
+            LocalRuntimeOptions {
+                base_url: Some("https://remote.example.com/v1".into()),
+                ..LocalRuntimeOptions::default()
+            },
+        )
+        .expect_err("remote base_url override must be rejected");
+        assert!(err.to_string().contains("loopback"), "{err}");
+
+        // Surrounding whitespace is trimmed and api_key is never serialized.
+        let resolved = LocalModelResolver::resolve(
+            manifest,
+            LocalRuntimeOptions {
+                base_url: Some("  http://127.0.0.1:8080/v1  ".into()),
+                api_key: Some("super-secret-local-token".into()),
+                ..LocalRuntimeOptions::default()
+            },
+        )
+        .expect("loopback URL with whitespace must resolve");
+
+        match &resolved.backend {
+            LocalRuntimeBackend::OpenAiCompatible {
+                base_url, api_key, ..
+            } => {
+                assert_eq!(base_url, "http://127.0.0.1:8080/v1");
+                assert_eq!(api_key.as_deref(), Some("super-secret-local-token"));
+            }
+            other => panic!("expected OpenAiCompatible, got {other:?}"),
+        }
+
+        let serialized = serde_json::to_string(&resolved.backend).expect("serialize backend");
+        assert!(
+            !serialized.contains("super-secret-local-token") && !serialized.contains("api_key"),
+            "api_key must not serialize: {serialized}"
+        );
     }
 }

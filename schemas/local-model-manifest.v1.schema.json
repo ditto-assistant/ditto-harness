@@ -125,7 +125,8 @@
       "properties": {
         "base_url": {
           "type": "string",
-          "description": "Local server base URL (e.g. http://localhost:11434 or http://127.0.0.1:8080/v1)."
+          "pattern": "^https?://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?(/.*)?$",
+          "description": "Local loopback server base URL (e.g. http://localhost:11434 or http://127.0.0.1:8080/v1). Remote hosts are rejected."
         },
         "served_model": {
           "type": "string",
@@ -133,11 +134,11 @@
         },
         "api_key_env": {
           "type": "string",
-          "description": "Optional environment variable name holding a bearer token for local proxies."
+          "description": "Optional environment variable name holding a bearer token for local loopback proxies."
         },
         "artifact_path": {
           "type": "string",
-          "description": "Optional path to the local weights file for SHA-256 verification (relative to manifest directory when relative)."
+          "description": "Optional relative path to the local weights file within the manifest directory for SHA-256 verification (absolute paths and '..' segments are rejected)."
         },
         "timeout_ms": {
           "type": "integer",
