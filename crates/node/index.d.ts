@@ -228,7 +228,11 @@ export interface SearchOptions {
   sessionId?: string
   /** Max results. Default 8. */
   limit?: number
-  /** Minimum cosine similarity. Default 0.15 (0.10 for subjects). */
+  /**
+   * Minimum cosine similarity for plain memory and subject searches
+   * (`searchMemories` with `useComposite: false` and `searchSubjects`).
+   * Default 0.15 (0.10 for subjects). Unsupported on composite searches.
+   */
   minSimilarity?: number
   /**
    * When true on `searchMemories`, routes through composite retrieval

@@ -784,9 +784,8 @@ impl Embedder for OpenAiCompatEmbedder {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
             return Err(Error::Embedding(format!(
-                "openai-compatible embed request to {url} returned {status}: {detail}"
+                "openai-compatible embed request to {url} returned {status}"
             )));
         }
         let mut parsed: OpenAiEmbedResponseBody = response.json().await.map_err(|err| {
@@ -802,6 +801,17 @@ impl Embedder for OpenAiCompatEmbedder {
             )));
         }
         parsed.data.sort_by_key(|d| d.index);
+        if parsed
+            .data
+            .iter()
+            .enumerate()
+            .any(|(expected, datum)| datum.index != expected)
+        {
+            return Err(Error::Embedding(format!(
+                "openai-compatible embed returned duplicate or out-of-range indices for {} texts",
+                req.texts.len()
+            )));
+        }
         let mut embeddings = Vec::with_capacity(parsed.data.len());
         for datum in parsed.data {
             if datum.embedding.len() != self.dims {

@@ -170,7 +170,9 @@ pub struct SearchOptions {
     pub session_id: Option<String>,
     /// Max results. Default 8.
     pub limit: Option<u32>,
-    /// Minimum cosine similarity. Default 0.15 (0.10 for subjects).
+    /// Minimum cosine similarity for plain memory and subject searches
+    /// (`searchMemories` with `useComposite: false` and `searchSubjects`).
+    /// Default 0.15 (0.10 for subjects). Unsupported on composite searches.
     pub min_similarity: Option<f64>,
     /// When true on `searchMemories`, routes through composite retrieval
     /// instead of plain cosine search.
@@ -364,7 +366,7 @@ impl Harness {
         if db_path != ":memory:" {
             if let Some(parent) = Path::new(&db_path).parent() {
                 if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|err| {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
                         js_err(format!("create db directory {}: {err}", parent.display()))
                     })?;
                 }
@@ -374,10 +376,7 @@ impl Harness {
             .ollama_base_url
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_OLLAMA_BASE_URL.to_string());
-        let embed_model = opts
-            .embed_model
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+        let embed_model = opts.embed_model.filter(|s| !s.trim().is_empty());
         let (embedder_kind, embedder): (String, Arc<dyn Embedder>) = match opts.embedder.as_deref()
         {
             None | Some("ollama") => {
@@ -385,9 +384,10 @@ impl Harness {
                     .embed_base_url
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| ollama_base_url.clone());
+                let model = embed_model.unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
                 (
                     "ollama".to_string(),
-                    Arc::new(OllamaEmbedder::with_model(base_url, embed_model)),
+                    Arc::new(OllamaEmbedder::with_model(base_url, model)),
                 )
             }
             Some("openai-compatible") | Some("openai-compat") => {
@@ -397,7 +397,10 @@ impl Harness {
                     .ok_or_else(|| {
                         js_err("openai-compatible embedder requires embedBaseUrl")
                     })?;
-                let mut client = OpenAiCompatEmbedder::new(base_url, embed_model);
+                let model = embed_model.ok_or_else(|| {
+                    js_err("openai-compatible embedder requires embedModel")
+                })?;
+                let mut client = OpenAiCompatEmbedder::new(base_url, model);
                 if let Some(api_key) = opts.embed_api_key.filter(|s| !s.is_empty()) {
                     client = client.with_api_key(api_key);
                 }
@@ -413,15 +416,23 @@ impl Harness {
                 )))
             }
         };
-        let predictor: Option<Arc<dyn WeightPredictor>> =
-            match opts.mlp_weights_path.filter(|s| !s.trim().is_empty()) {
-                Some(path) => {
-                    let loaded = MlpPredictor::load(Path::new(&path))
-                        .map_err(|err| js_err(format!("load mlp weights {path:?}: {err}")))?;
-                    Some(Arc::new(loaded) as Arc<dyn WeightPredictor>)
-                }
-                None => None,
-            };
+        let predictor: Option<Arc<dyn WeightPredictor>> = match opts
+            .mlp_weights_path
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(path) => {
+                let error_path = path.clone();
+                let loaded =
+                    tokio::task::spawn_blocking(move || MlpPredictor::load(Path::new(&path)))
+                        .await
+                        .map_err(|err| {
+                            js_err(format!("join mlp weights loader {error_path:?}: {err}"))
+                        })?
+                        .map_err(|err| js_err(format!("load mlp weights {error_path:?}: {err}")))?;
+                Some(Arc::new(loaded) as Arc<dyn WeightPredictor>)
+            }
+            None => None,
+        };
         let mlp_loaded = predictor.is_some();
         let db = Db::open(&db_path).await.map_err(js_err)?;
         let store = Arc::new(Store::new(StoreOptions {
@@ -526,6 +537,11 @@ impl Harness {
         let opts = opts.unwrap_or_default();
         let store = Arc::clone(&self.store);
         if opts.use_composite.unwrap_or(false) {
+            if opts.min_similarity.is_some() {
+                return Err(js_err(
+                    "minSimilarity is not supported for composite memory search",
+                ));
+            }
             let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
             let (memories, _meta) = store
                 .search_composite_memories(CompositeSearchRequest {
@@ -569,6 +585,11 @@ impl Harness {
         opts: Option<SearchOptions>,
     ) -> Result<Value> {
         let opts = opts.unwrap_or_default();
+        if opts.min_similarity.is_some() {
+            return Err(js_err(
+                "minSimilarity is not supported for composite memory search",
+            ));
+        }
         let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
         let store = Arc::clone(&self.store);
         let (memories, metadata) = store
