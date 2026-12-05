@@ -2,36 +2,56 @@
 /* eslint-disable */
 /**
  * Agent memory harness over a local Turso/SQLite database: save and search
- * memories with vector similarity, search the subject graph, run the dream
- * (subject extraction) pipeline, and run one memory-augmented chat turn.
+ * memories with vector and composite V2/MLP retrieval, search the subject
+ * graph, prepare prompt context, run the dream (subject extraction) pipeline,
+ * and run memory-augmented chat or completion/extraction turns against local
+ * Ollama or OpenAI-compatible endpoints.
  */
 export declare class Harness {
   /**
-   * Opens (creating if needed) the database at `dbPath`, applies
-   * migrations, and wires the memory store with the configured embedder.
+   * Opens (creating parent directories and database file if needed) the
+   * database at `dbPath`, applies migrations, and wires the memory store
+   * with the configured embedder and optional MLP weight predictor.
    * Static factory: `const h = await Harness.open("./mem.db")`.
    */
   static open(dbPath: string, opts?: OpenOptions | undefined | null): Promise<Harness>
+  /**
+   * Returns status metadata and live Turso table counts (optionally scoped
+   * to one `uid`).
+   */
+  status(uid?: string | undefined | null): Promise<any>
   /** Creates the user row if it does not exist (idempotent). */
   seedUser(uid: string): Promise<void>
   /**
-   * Saves one memory pair from a JSON object (camelCase keys:
-   * `userId`, `prompt`, `response`, plus optional `id`, `title`,
-   * `summary`, `sessionId`, `source`, `timestamp` (RFC3339), `daysAgo`,
-   * `subjects: [{text, description, key}]`). Embeds the pair and each
-   * subject; returns the stored memory as a JSON object.
+   * Saves or upserts one memory pair or channel message from a JSON object
+   * (camelCase keys: `userId`, `prompt`, `response`, plus optional `id`,
+   * `kgId`, `title`, `summary`, `sessionId`, `source`, `sourceContext`,
+   * `timestamp` (RFC3339), `daysAgo`, `subjects: [{text, description, key}]`).
+   * Reusing `(userId, id)` updates the existing row in place.
    */
   saveMemory(json: any): Promise<any>
   /**
-   * Vector-searches the user's memories for `query`; returns memory JSON
-   * objects ordered by descending similarity.
+   * Vector-searches (or composite-searches when `opts.useComposite` is true)
+   * the user's memories for `query`; returns memory JSON objects ordered by
+   * descending score.
    */
   searchMemories(uid: string, query: string, opts?: SearchOptions | undefined | null): Promise<Array<any>>
+  /**
+   * Composite (cosine + recency + subject frequency + V2/MLP features)
+   * search over the user's memories; returns `{ memories, metadata }` as
+   * JSON. Defaults to the V2 scoring variant.
+   */
+  searchCompositeMemories(uid: string, query: string, opts?: SearchOptions | undefined | null): Promise<any>
   /**
    * Vector-searches the user's subject graph for `query`; returns subject
    * JSON objects ordered by descending similarity.
    */
-  searchSubjects(uid: string, query: string): Promise<Array<any>>
+  searchSubjects(uid: string, query: string, opts?: SearchOptions | undefined | null): Promise<Array<any>>
+  /**
+   * Prepares memory-augmented prompt context (messages, tool definitions,
+   * and retrieved memories) without invoking a chat model.
+   */
+  prepare(uid: string, message: string, opts?: PrepareOptions | undefined | null): Promise<any>
   /**
    * Runs the dream pipeline over the user's recent memories: extracts
    * durable subjects with the configured chat model, dedups/merges them
@@ -40,6 +60,12 @@ export declare class Harness {
    */
   dream(uid: string, opts?: ModelOptions | undefined | null): Promise<any>
   /**
+   * Runs one local chat, completion, or extraction turn against the
+   * configured Ollama or OpenAI-compatible model, optionally injecting
+   * local Turso memory context and memory tools.
+   */
+  run(uid: string, message: string, opts?: ModelOptions | undefined | null): Promise<ChatTurnResult>
+  /**
    * Runs one memory-augmented chat turn: retrieves prompt memories,
    * exposes the five memory tools to the agent loop, and (by default)
    * saves the exchange as a new memory pair.
@@ -47,7 +73,7 @@ export declare class Harness {
   chat(uid: string, message: string, opts?: ModelOptions | undefined | null): Promise<ChatTurnResult>
 }
 
-/** Result of one [`Harness::chat`] turn. */
+/** Result of one [`Harness::chat`] or [`Harness::run`] turn. */
 export interface ChatTurnResult {
   /** Final assistant text. */
   response: string
@@ -55,30 +81,72 @@ export interface ChatTurnResult {
   cost: number
   /** Names of the tools the agent called, in order. */
   toolCalls: Array<string>
+  /** Public pair id of the saved memory when `saveMemory` persisted one. */
+  savedMemoryId?: string
+  /** Total input tokens reported across model calls in this turn. */
+  inputTokens?: number
+  /** Total output tokens reported across model calls in this turn. */
+  outputTokens?: number
+  /** Total tokens reported across model calls in this turn. */
+  totalTokens?: number
 }
 
 /** Returns the ditto-harness crate version. */
 export declare function harnessVersion(): string
 
-/** Chat-model selection shared by [`Harness::dream`] and [`Harness::chat`]. */
+/**
+ * Chat-model selection shared by [`Harness::dream`], [`Harness::chat`], and
+ * [`Harness::run`].
+ */
 export interface ModelOptions {
-  /** `"ollama"` (default), `"openrouter"`, or `"vllm"`. */
+  /**
+   * `"ollama"` (default), `"openai-compatible"` (alias `"openai-compat"`),
+   * `"vllm"`, or `"openrouter"`.
+   */
   provider?: string
   /**
    * Model name. Default for ollama: `gemma3:4b`. Required for
-   * openrouter/vllm.
+   * openai-compatible/openrouter/vllm.
    */
   model?: string
-  /** Provider base URL (ollama/vllm). Required for vllm. */
+  /**
+   * Provider base URL (ollama/openai-compatible/vllm). Required for
+   * openai-compatible and vllm.
+   */
   baseUrl?: string
-  /** API key for openrouter; falls back to `OPENROUTER_API_KEY`. */
+  /**
+   * Optional API key for openai-compatible/openrouter; openrouter falls
+   * back to `OPENROUTER_API_KEY`.
+   */
   apiKey?: string
-  /** Chat session id. Default `"main"`. (chat only) */
+  /** Optional knowledge graph id; empty derives `user_memories_<uid>`. */
+  kgId?: string
+  /** Chat session id. Default `"main"`. (chat/run only) */
   sessionId?: string
-  /** Max agent-loop turns. Default 8. (chat only) */
+  /** Optional system prompt prepended to the turn. (chat/run only) */
+  systemPrompt?: string
+  /** Max agent-loop turns. Default 8. (chat/run only) */
   maxTurns?: number
-  /** Persist the exchange as a memory pair. Default true. (chat only) */
+  /** Optional max output tokens passed to the model. */
+  maxTokens?: number
+  /** Optional sampling temperature passed to the model. */
+  temperature?: number
+  /** Persist the exchange as a memory pair. Default true. (chat/run only) */
   saveMemory?: boolean
+  /** Expose the five memory tools to the model. Default true. (chat/run only) */
+  includeMemoryTools?: boolean
+  /** Use composite retrieval when preparing memory context. Default true. */
+  useComposite?: boolean
+  /** Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`). */
+  variant?: string
+  /** Max long-term memories injected into context. (chat/run only) */
+  longTermLimit?: number
+  /** Max short-term recent session memories injected into context. (chat/run only) */
+  shortTermLimit?: number
+  /** Source label stored when `saveMemory` is true. Default `"node"`. */
+  source?: string
+  /** Optional source context stored when `saveMemory` is true. */
+  sourceContext?: string
   /** Cap on memories considered, newest first. Default 128. (dream only) */
   maxMemories?: number
   /** Run the dream refine stage. Default true. (dream only) */
@@ -88,23 +156,89 @@ export interface ModelOptions {
 /** Options for [`Harness::open`]. */
 export interface OpenOptions {
   /**
-   * Base URL for the local Ollama server used for embeddings.
-   * Default: `http://localhost:11434`.
+   * Base URL for the local Ollama server used for embeddings (and default
+   * chat model). Default: `http://localhost:11434`.
    */
   ollamaBaseUrl?: string
   /**
-   * Embedder backend: `"ollama"` (default, embeddinggemma 768 dims) or
-   * `"hash"` (deterministic offline stub for tests/smoke runs).
+   * Embedder backend: `"ollama"` (default, embeddinggemma 768 dims),
+   * `"openai-compatible"` (or `"openai-compat"`), or `"hash"`
+   * (deterministic offline fallback).
    */
   embedder?: string
+  /**
+   * Base URL for the embedding server when using `"openai-compatible"`
+   * (or overrides `ollamaBaseUrl` when using `"ollama"`).
+   */
+  embedBaseUrl?: string
+  /**
+   * Embedding model name (default `"embeddinggemma"` for ollama; required
+   * for `"openai-compatible"`). Must emit 768-dim vectors.
+   */
+  embedModel?: string
+  /** Optional Bearer API key for `"openai-compatible"` embeddings. */
+  embedApiKey?: string
+  /**
+   * When true, sends `"dimensions": 768` in `"openai-compatible"` embedding
+   * requests (for servers supporting Matryoshka truncation).
+   */
+  embedSendDimensions?: boolean
+  /**
+   * Optional path to a binary `MlpPredictor` weight artifact used for
+   * learned V2 composite ranking.
+   */
+  mlpWeightsPath?: string
 }
 
-/** Options for [`Harness::search_memories`]. */
+/** Options for [`Harness::prepare`]. */
+export interface PrepareOptions {
+  /** Optional knowledge graph id; empty derives `user_memories_<uid>`. */
+  kgId?: string
+  /** Chat session id. Default `"main"`. */
+  sessionId?: string
+  /** Optional system prompt prepended ahead of memory context. */
+  systemPrompt?: string
+  /** Max long-term memories injected into context. */
+  longTermLimit?: number
+  /** Max short-term recent session memories injected into context. */
+  shortTermLimit?: number
+  /** Candidate pool size for composite retrieval. */
+  candidatePoolSize?: number
+  /** Public pair ids to exclude from retrieval. */
+  excludePairIds?: Array<string>
+  /** Use composite retrieval (default true). */
+  useComposite?: boolean
+  /** Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`). */
+  variant?: string
+  /**
+   * Include the five standard memory tools in returned tool definitions
+   * (default true).
+   */
+  includeMemoryTools?: boolean
+}
+
+/**
+ * Options for [`Harness::search_memories`], [`Harness::search_composite_memories`],
+ * and [`Harness::search_subjects`].
+ */
 export interface SearchOptions {
+  /** Optional knowledge graph id; empty derives `user_memories_<uid>`. */
+  kgId?: string
   /** Restrict to one session; omit to search all sessions. */
   sessionId?: string
   /** Max results. Default 8. */
   limit?: number
-  /** Minimum cosine similarity. Default 0.15. */
+  /** Minimum cosine similarity. Default 0.15 (0.10 for subjects). */
   minSimilarity?: number
+  /**
+   * When true on `searchMemories`, routes through composite retrieval
+   * instead of plain cosine search.
+   */
+  useComposite?: boolean
+  /** Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`). */
+  variant?: string
+  /** Candidate pool size for composite retrieval. */
+  candidatePoolSize?: number
+  /** Public pair ids to exclude from results. */
+  excludePairIds?: Array<string>
 }
