@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Node.js bindings for ditto-harness (napi-rs v3).
 //!
-//! Deliberately JSON-heavy: memories, subjects, and dream reports cross the
-//! boundary as plain JSON objects (`serde_json::Value`), keeping the surface
-//! small and honest while the Rust core stays the source of truth.
+//! Deliberately JSON-heavy: memories, subjects, prepare payloads, and dream
+//! reports cross the boundary as plain JSON objects (`serde_json::Value`),
+//! keeping the surface small and honest while the Rust core stays the source
+//! of truth.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
@@ -12,7 +14,7 @@ use napi::bindgen_prelude::Result;
 use napi::Error as NapiError;
 use napi_derive::napi;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use ditto_harness::agent::EventHandler;
 use ditto_harness::chat::{
@@ -21,13 +23,17 @@ use ditto_harness::chat::{
 use ditto_harness::db::{Db, EMBEDDING_DIMS};
 use ditto_harness::dream::{DreamOptions, Dreamer};
 use ditto_harness::memory::{
-    SaveMemoryRequest, SearchMemoriesRequest, SearchSubjectsRequest, Store, StoreOptions,
-    SubjectInput,
+    CompositeSearchRequest, SaveMemoryRequest, SearchMemoriesRequest, SearchSubjectsRequest, Store,
+    StoreOptions, SubjectInput,
 };
 use ditto_harness::models::{
-    ChatModelConfig, OllamaEmbedder, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_CHAT_MODEL,
+    ChatModelConfig, ModelParams, OllamaEmbedder, OpenAiCompatEmbedder, DEFAULT_EMBED_MODEL,
+    DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_CHAT_MODEL,
 };
-use ditto_harness::types::{EmbedRequest, EmbedResponse, Embedder, Model};
+use ditto_harness::retrieval::{MlpPredictor, Variant, WeightPredictor};
+use ditto_harness::types::{
+    ChatChunk, ChatMessage, EmbedRequest, EmbedResponse, Embedder, Model, ToolDefinition,
+};
 
 /// Returns the ditto-harness crate version.
 #[napi]
@@ -43,14 +49,35 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<Value> {
     serde_json::to_value(value).map_err(js_err)
 }
 
+fn parse_variant(raw: Option<&str>, default: Variant) -> Result<Variant> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(default),
+        Some("v1") | Some("legacy") => Ok(Variant::Legacy),
+        Some("v2") => Ok(Variant::V2),
+        Some(other) => Err(js_err(format!(
+            "unknown retrieval variant {other:?}: expected \"v1\" or \"v2\""
+        ))),
+    }
+}
+
+fn saturate_u32(val: i64) -> u32 {
+    if val <= 0 {
+        0
+    } else if val > u32::MAX as i64 {
+        u32::MAX
+    } else {
+        val as u32
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Stub embedder (offline path)
+// Stub embedder (offline path) & unconfigured model stub (for prepare())
 // ---------------------------------------------------------------------------
 
-/// Deterministic bag-of-words embedder used when no Ollama server is
-/// available (mirrors the harness test `HashEmbedder`): each lowercase
-/// whitespace token bumps one hashed dimension, then the vector is
-/// L2-normalized. Useful for tests and offline smoke runs only.
+/// Deterministic bag-of-words embedder used when no Ollama or OpenAI-compatible
+/// embedding server is available (mirrors the harness test `HashEmbedder`):
+/// each lowercase whitespace token bumps one hashed dimension, then the vector
+/// is L2-normalized. Useful for tests and offline fallback runs.
 struct HashEmbedder;
 
 #[async_trait::async_trait]
@@ -84,6 +111,23 @@ fn hash_embedding(text: &str) -> Vec<f32> {
     vec
 }
 
+/// Placeholder model passed to `ChatHarness::prepare` (which never invokes
+/// `Model::next`).
+struct PrepareOnlyModel;
+
+#[async_trait::async_trait]
+impl Model for PrepareOnlyModel {
+    async fn next(
+        &self,
+        _messages: &[ChatMessage],
+        _tools: &[ToolDefinition],
+    ) -> ditto_harness::Result<ChatChunk> {
+        Err(ditto_harness::Error::Model(
+            "prepare-only model cannot execute completions".into(),
+        ))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Option objects (typed for .d.ts)
 // ---------------------------------------------------------------------------
@@ -92,52 +136,134 @@ fn hash_embedding(text: &str) -> Vec<f32> {
 #[napi(object)]
 #[derive(Default)]
 pub struct OpenOptions {
-    /// Base URL for the local Ollama server used for embeddings.
-    /// Default: `http://localhost:11434`.
+    /// Base URL for the local Ollama server used for embeddings (and default
+    /// chat model). Default: `http://localhost:11434`.
     pub ollama_base_url: Option<String>,
-    /// Embedder backend: `"ollama"` (default, embeddinggemma 768 dims) or
-    /// `"hash"` (deterministic offline stub for tests/smoke runs).
+    /// Embedder backend: `"ollama"` (default, embeddinggemma 768 dims),
+    /// `"openai-compatible"` (or `"openai-compat"`), or `"hash"`
+    /// (deterministic offline fallback).
     pub embedder: Option<String>,
+    /// Base URL for the embedding server when using `"openai-compatible"`
+    /// (or overrides `ollamaBaseUrl` when using `"ollama"`).
+    pub embed_base_url: Option<String>,
+    /// Embedding model name (default `"embeddinggemma"` for ollama; required
+    /// for `"openai-compatible"`). Must emit 768-dim vectors.
+    pub embed_model: Option<String>,
+    /// Optional Bearer API key for `"openai-compatible"` embeddings.
+    pub embed_api_key: Option<String>,
+    /// When true, sends `"dimensions": 768` in `"openai-compatible"` embedding
+    /// requests (for servers supporting Matryoshka truncation).
+    pub embed_send_dimensions: Option<bool>,
+    /// Optional path to a binary `MlpPredictor` weight artifact used for
+    /// learned V2 composite ranking.
+    pub mlp_weights_path: Option<String>,
 }
 
-/// Options for [`Harness::search_memories`].
+/// Options for [`Harness::search_memories`], [`Harness::search_composite_memories`],
+/// and [`Harness::search_subjects`].
 #[napi(object)]
 #[derive(Default)]
 pub struct SearchOptions {
+    /// Optional knowledge graph id; empty derives `user_memories_<uid>`.
+    pub kg_id: Option<String>,
     /// Restrict to one session; omit to search all sessions.
     pub session_id: Option<String>,
     /// Max results. Default 8.
     pub limit: Option<u32>,
-    /// Minimum cosine similarity. Default 0.15.
+    /// Minimum cosine similarity for plain memory and subject searches
+    /// (`searchMemories` with `useComposite: false` and `searchSubjects`).
+    /// Default 0.15 (0.10 for subjects). Unsupported on composite searches.
     pub min_similarity: Option<f64>,
+    /// When true on `searchMemories`, routes through composite retrieval
+    /// instead of plain cosine search.
+    pub use_composite: Option<bool>,
+    /// Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`).
+    pub variant: Option<String>,
+    /// Candidate pool size for composite retrieval.
+    pub candidate_pool_size: Option<u32>,
+    /// Public pair ids to exclude from results.
+    pub exclude_pair_ids: Option<Vec<String>>,
 }
 
-/// Chat-model selection shared by [`Harness::dream`] and [`Harness::chat`].
+/// Options for [`Harness::prepare`].
+#[napi(object)]
+#[derive(Default)]
+pub struct PrepareOptions {
+    /// Optional knowledge graph id; empty derives `user_memories_<uid>`.
+    pub kg_id: Option<String>,
+    /// Chat session id. Default `"main"`.
+    pub session_id: Option<String>,
+    /// Optional system prompt prepended ahead of memory context.
+    pub system_prompt: Option<String>,
+    /// Max long-term memories injected into context.
+    pub long_term_limit: Option<u32>,
+    /// Max short-term recent session memories injected into context.
+    pub short_term_limit: Option<u32>,
+    /// Candidate pool size for composite retrieval.
+    pub candidate_pool_size: Option<u32>,
+    /// Public pair ids to exclude from retrieval.
+    pub exclude_pair_ids: Option<Vec<String>>,
+    /// Use composite retrieval (default true).
+    pub use_composite: Option<bool>,
+    /// Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`).
+    pub variant: Option<String>,
+    /// Include the five standard memory tools in returned tool definitions
+    /// (default true).
+    pub include_memory_tools: Option<bool>,
+}
+
+/// Chat-model selection shared by [`Harness::dream`], [`Harness::chat`], and
+/// [`Harness::run`].
 #[napi(object)]
 #[derive(Default)]
 pub struct ModelOptions {
-    /// `"ollama"` (default), `"openrouter"`, or `"vllm"`.
+    /// `"ollama"` (default), `"openai-compatible"` (alias `"openai-compat"`),
+    /// `"vllm"`, or `"openrouter"`.
     pub provider: Option<String>,
     /// Model name. Default for ollama: `gemma3:4b`. Required for
-    /// openrouter/vllm.
+    /// openai-compatible/openrouter/vllm.
     pub model: Option<String>,
-    /// Provider base URL (ollama/vllm). Required for vllm.
+    /// Provider base URL (ollama/openai-compatible/vllm). Required for
+    /// openai-compatible and vllm.
     pub base_url: Option<String>,
-    /// API key for openrouter; falls back to `OPENROUTER_API_KEY`.
+    /// Optional API key for openai-compatible/openrouter; openrouter falls
+    /// back to `OPENROUTER_API_KEY`.
     pub api_key: Option<String>,
-    /// Chat session id. Default `"main"`. (chat only)
+    /// Optional knowledge graph id; empty derives `user_memories_<uid>`.
+    pub kg_id: Option<String>,
+    /// Chat session id. Default `"main"`. (chat/run only)
     pub session_id: Option<String>,
-    /// Max agent-loop turns. Default 8. (chat only)
+    /// Optional system prompt prepended to the turn. (chat/run only)
+    pub system_prompt: Option<String>,
+    /// Max agent-loop turns. Default 8. (chat/run only)
     pub max_turns: Option<u32>,
-    /// Persist the exchange as a memory pair. Default true. (chat only)
+    /// Optional max output tokens passed to the model.
+    pub max_tokens: Option<u32>,
+    /// Optional sampling temperature passed to the model.
+    pub temperature: Option<f64>,
+    /// Persist the exchange as a memory pair. Default true. (chat/run only)
     pub save_memory: Option<bool>,
+    /// Expose the five memory tools to the model. Default true. (chat/run only)
+    pub include_memory_tools: Option<bool>,
+    /// Use composite retrieval when preparing memory context. Default true.
+    pub use_composite: Option<bool>,
+    /// Composite scoring variant: `"v1"` or `"v2"` (default `"v2"`).
+    pub variant: Option<String>,
+    /// Max long-term memories injected into context. (chat/run only)
+    pub long_term_limit: Option<u32>,
+    /// Max short-term recent session memories injected into context. (chat/run only)
+    pub short_term_limit: Option<u32>,
+    /// Source label stored when `saveMemory` is true. Default `"node"`.
+    pub source: Option<String>,
+    /// Optional source context stored when `saveMemory` is true.
+    pub source_context: Option<String>,
     /// Cap on memories considered, newest first. Default 128. (dream only)
     pub max_memories: Option<u32>,
     /// Run the dream refine stage. Default true. (dream only)
     pub refine: Option<bool>,
 }
 
-/// Result of one [`Harness::chat`] turn.
+/// Result of one [`Harness::chat`] or [`Harness::run`] turn.
 #[napi(object)]
 pub struct ChatTurnResult {
     /// Final assistant text.
@@ -146,6 +272,14 @@ pub struct ChatTurnResult {
     pub cost: f64,
     /// Names of the tools the agent called, in order.
     pub tool_calls: Vec<String>,
+    /// Public pair id of the saved memory when `saveMemory` persisted one.
+    pub saved_memory_id: Option<String>,
+    /// Total input tokens reported across model calls in this turn.
+    pub input_tokens: Option<u32>,
+    /// Total output tokens reported across model calls in this turn.
+    pub output_tokens: Option<u32>,
+    /// Total tokens reported across model calls in this turn.
+    pub total_tokens: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -203,48 +337,140 @@ impl EventHandler for RecordingEvents {
 // ---------------------------------------------------------------------------
 
 /// Agent memory harness over a local Turso/SQLite database: save and search
-/// memories with vector similarity, search the subject graph, run the dream
-/// (subject extraction) pipeline, and run one memory-augmented chat turn.
+/// memories with vector and composite V2/MLP retrieval, search the subject
+/// graph, prepare prompt context, run the dream (subject extraction) pipeline,
+/// and run memory-augmented chat or completion/extraction turns against local
+/// Ollama or OpenAI-compatible endpoints.
 #[napi]
 pub struct Harness {
     store: Arc<Store>,
     embedder: Arc<dyn Embedder>,
     ollama_base_url: String,
+    db_path: String,
+    embedder_kind: String,
+    mlp_loaded: bool,
 }
 
 #[napi]
 impl Harness {
-    /// Opens (creating if needed) the database at `dbPath`, applies
-    /// migrations, and wires the memory store with the configured embedder.
+    /// Opens (creating parent directories and database file if needed) the
+    /// database at `dbPath`, applies migrations, and wires the memory store
+    /// with the configured embedder and optional MLP weight predictor.
     /// Static factory: `const h = await Harness.open("./mem.db")`.
     #[napi]
     pub async fn open(db_path: String, opts: Option<OpenOptions>) -> Result<Harness> {
         let opts = opts.unwrap_or_default();
+        if db_path.trim().is_empty() {
+            return Err(js_err("open: dbPath must not be empty"));
+        }
+        if db_path != ":memory:" {
+            if let Some(parent) = Path::new(&db_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                        js_err(format!("create db directory {}: {err}", parent.display()))
+                    })?;
+                }
+            }
+        }
         let ollama_base_url = opts
             .ollama_base_url
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_OLLAMA_BASE_URL.to_string());
-        let embedder: Arc<dyn Embedder> = match opts.embedder.as_deref() {
-            None | Some("ollama") => Arc::new(OllamaEmbedder::new(ollama_base_url.clone())),
-            Some("hash") => Arc::new(HashEmbedder),
+        let embed_model = opts.embed_model.filter(|s| !s.trim().is_empty());
+        let (embedder_kind, embedder): (String, Arc<dyn Embedder>) = match opts.embedder.as_deref()
+        {
+            None | Some("ollama") => {
+                let base_url = opts
+                    .embed_base_url
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| ollama_base_url.clone());
+                let model = embed_model.unwrap_or_else(|| DEFAULT_EMBED_MODEL.to_string());
+                (
+                    "ollama".to_string(),
+                    Arc::new(OllamaEmbedder::with_model(base_url, model)),
+                )
+            }
+            Some("openai-compatible") | Some("openai-compat") => {
+                let base_url = opts
+                    .embed_base_url
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        js_err("openai-compatible embedder requires embedBaseUrl")
+                    })?;
+                let model = embed_model.ok_or_else(|| {
+                    js_err("openai-compatible embedder requires embedModel")
+                })?;
+                let mut client = OpenAiCompatEmbedder::new(base_url, model);
+                if let Some(api_key) = opts.embed_api_key.filter(|s| !s.is_empty()) {
+                    client = client.with_api_key(api_key);
+                }
+                if opts.embed_send_dimensions.unwrap_or(false) {
+                    client = client.with_dimensions_param(true);
+                }
+                ("openai-compatible".to_string(), Arc::new(client))
+            }
+            Some("hash") => ("hash".to_string(), Arc::new(HashEmbedder)),
             Some(other) => {
                 return Err(js_err(format!(
-                    "unknown embedder {other:?}: expected \"ollama\" or \"hash\""
+                    "unknown embedder {other:?}: expected \"ollama\", \"openai-compatible\", or \"hash\""
                 )))
             }
         };
+        let predictor: Option<Arc<dyn WeightPredictor>> = match opts
+            .mlp_weights_path
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(path) => {
+                let error_path = path.clone();
+                let loaded =
+                    tokio::task::spawn_blocking(move || MlpPredictor::load(Path::new(&path)))
+                        .await
+                        .map_err(|err| {
+                            js_err(format!("join mlp weights loader {error_path:?}: {err}"))
+                        })?
+                        .map_err(|err| js_err(format!("load mlp weights {error_path:?}: {err}")))?;
+                Some(Arc::new(loaded) as Arc<dyn WeightPredictor>)
+            }
+            None => None,
+        };
+        let mlp_loaded = predictor.is_some();
         let db = Db::open(&db_path).await.map_err(js_err)?;
         let store = Arc::new(Store::new(StoreOptions {
             db: Arc::new(db),
             embedder: Arc::clone(&embedder),
-            predictor: None,
+            predictor,
             reranker: None,
         }));
         Ok(Harness {
             store,
             embedder,
             ollama_base_url,
+            db_path,
+            embedder_kind,
+            mlp_loaded,
         })
+    }
+
+    /// Returns status metadata and live Turso table counts (optionally scoped
+    /// to one `uid`).
+    #[napi]
+    pub async fn status(&self, uid: Option<String>) -> Result<Value> {
+        let store = Arc::clone(&self.store);
+        let filter_uid = uid.filter(|s| !s.trim().is_empty());
+        let stats = store
+            .db()
+            .stats(filter_uid.as_deref())
+            .await
+            .map_err(js_err)?;
+        Ok(json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "dbPath": self.db_path,
+            "embedder": self.embedder_kind,
+            "mlpLoaded": self.mlp_loaded,
+            "memoryPairs": stats.memory_pairs,
+            "subjects": stats.subjects,
+            "subjectLinks": stats.subject_links,
+        }))
     }
 
     /// Creates the user row if it does not exist (idempotent).
@@ -254,11 +480,11 @@ impl Harness {
         store.db().upsert_user(&uid).await.map_err(js_err)
     }
 
-    /// Saves one memory pair from a JSON object (camelCase keys:
-    /// `userId`, `prompt`, `response`, plus optional `id`, `title`,
-    /// `summary`, `sessionId`, `source`, `timestamp` (RFC3339), `daysAgo`,
-    /// `subjects: [{text, description, key}]`). Embeds the pair and each
-    /// subject; returns the stored memory as a JSON object.
+    /// Saves or upserts one memory pair or channel message from a JSON object
+    /// (camelCase keys: `userId`, `prompt`, `response`, plus optional `id`,
+    /// `kgId`, `title`, `summary`, `sessionId`, `source`, `sourceContext`,
+    /// `timestamp` (RFC3339), `daysAgo`, `subjects: [{text, description, key}]`).
+    /// Reusing `(userId, id)` updates the existing row in place.
     #[napi]
     pub async fn save_memory(&self, json: Value) -> Result<Value> {
         let req: SaveMemoryJson = serde_json::from_value(json).map_err(js_err)?;
@@ -298,8 +524,9 @@ impl Harness {
         to_json(&memory)
     }
 
-    /// Vector-searches the user's memories for `query`; returns memory JSON
-    /// objects ordered by descending similarity.
+    /// Vector-searches (or composite-searches when `opts.useComposite` is true)
+    /// the user's memories for `query`; returns memory JSON objects ordered by
+    /// descending score.
     #[napi]
     pub async fn search_memories(
         &self,
@@ -309,34 +536,142 @@ impl Harness {
     ) -> Result<Vec<Value>> {
         let opts = opts.unwrap_or_default();
         let store = Arc::clone(&self.store);
+        if opts.use_composite.unwrap_or(false) {
+            if opts.min_similarity.is_some() {
+                return Err(js_err(
+                    "minSimilarity is not supported for composite memory search",
+                ));
+            }
+            let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
+            let (memories, _meta) = store
+                .search_composite_memories(CompositeSearchRequest {
+                    user_id: uid,
+                    kg_id: opts.kg_id.unwrap_or_default(),
+                    session_id: opts.session_id.unwrap_or_default(),
+                    query,
+                    limit: opts.limit.unwrap_or(0) as usize,
+                    candidate_pool_size: opts.candidate_pool_size.unwrap_or(0) as usize,
+                    exclude_pair_ids: opts.exclude_pair_ids.unwrap_or_default(),
+                    variant,
+                    ..CompositeSearchRequest::default()
+                })
+                .await
+                .map_err(js_err)?;
+            return memories.iter().map(to_json).collect();
+        }
         let memories = store
             .search_memories(SearchMemoriesRequest {
                 user_id: uid,
+                kg_id: opts.kg_id.unwrap_or_default(),
                 session_id: opts.session_id.unwrap_or_default(),
                 queries: vec![query],
                 limit: opts.limit.unwrap_or(0) as usize,
                 min_similarity: opts.min_similarity.unwrap_or(0.0),
-                ..SearchMemoriesRequest::default()
+                exclude_pair_ids: opts.exclude_pair_ids.unwrap_or_default(),
             })
             .await
             .map_err(js_err)?;
         memories.iter().map(to_json).collect()
     }
 
+    /// Composite (cosine + recency + subject frequency + V2/MLP features)
+    /// search over the user's memories; returns `{ memories, metadata }` as
+    /// JSON. Defaults to the V2 scoring variant.
+    #[napi]
+    pub async fn search_composite_memories(
+        &self,
+        uid: String,
+        query: String,
+        opts: Option<SearchOptions>,
+    ) -> Result<Value> {
+        let opts = opts.unwrap_or_default();
+        if opts.min_similarity.is_some() {
+            return Err(js_err(
+                "minSimilarity is not supported for composite memory search",
+            ));
+        }
+        let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
+        let store = Arc::clone(&self.store);
+        let (memories, metadata) = store
+            .search_composite_memories(CompositeSearchRequest {
+                user_id: uid,
+                kg_id: opts.kg_id.unwrap_or_default(),
+                session_id: opts.session_id.unwrap_or_default(),
+                query,
+                limit: opts.limit.unwrap_or(0) as usize,
+                candidate_pool_size: opts.candidate_pool_size.unwrap_or(0) as usize,
+                exclude_pair_ids: opts.exclude_pair_ids.unwrap_or_default(),
+                variant,
+                ..CompositeSearchRequest::default()
+            })
+            .await
+            .map_err(js_err)?;
+        Ok(json!({
+            "memories": memories.iter().map(to_json).collect::<Result<Vec<_>>>()?,
+            "metadata": metadata.as_ref().map(to_json).transpose()?,
+        }))
+    }
+
     /// Vector-searches the user's subject graph for `query`; returns subject
     /// JSON objects ordered by descending similarity.
     #[napi]
-    pub async fn search_subjects(&self, uid: String, query: String) -> Result<Vec<Value>> {
+    pub async fn search_subjects(
+        &self,
+        uid: String,
+        query: String,
+        opts: Option<SearchOptions>,
+    ) -> Result<Vec<Value>> {
+        let opts = opts.unwrap_or_default();
         let store = Arc::clone(&self.store);
         let subjects = store
             .search_subjects(SearchSubjectsRequest {
                 user_id: uid,
+                kg_id: opts.kg_id.unwrap_or_default(),
                 queries: vec![query],
-                ..SearchSubjectsRequest::default()
+                limit: opts.limit.unwrap_or(0) as usize,
+                min_similarity: opts.min_similarity.unwrap_or(0.0),
             })
             .await
             .map_err(js_err)?;
         subjects.iter().map(to_json).collect()
+    }
+
+    /// Prepares memory-augmented prompt context (messages, tool definitions,
+    /// and retrieved memories) without invoking a chat model.
+    #[napi]
+    pub async fn prepare(
+        &self,
+        uid: String,
+        message: String,
+        opts: Option<PrepareOptions>,
+    ) -> Result<Value> {
+        let opts = opts.unwrap_or_default();
+        let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
+        let store = Arc::clone(&self.store);
+        let harness = ChatHarness::new(ChatOptions {
+            model: Arc::new(PrepareOnlyModel),
+            memory: Some(store),
+            tools: Vec::new(),
+            include_memory_tools: opts.include_memory_tools.unwrap_or(true),
+        });
+        let prepared = harness
+            .prepare(PrepareRequest {
+                user_id: uid,
+                kg_id: opts.kg_id.unwrap_or_default(),
+                session_id: opts.session_id.unwrap_or_default(),
+                user_input: message,
+                system_prompt: opts.system_prompt.unwrap_or_default(),
+                long_term_limit: opts.long_term_limit.unwrap_or(0) as usize,
+                short_term_limit: opts.short_term_limit.unwrap_or(0) as usize,
+                candidate_pool_size: opts.candidate_pool_size.unwrap_or(0) as usize,
+                exclude_pair_ids: opts.exclude_pair_ids.unwrap_or_default(),
+                variant,
+                use_composite: opts.use_composite.unwrap_or(true),
+                ..PrepareRequest::default()
+            })
+            .await
+            .map_err(js_err)?;
+        to_json(&prepared)
     }
 
     /// Runs the dream pipeline over the user's recent memories: extracts
@@ -364,6 +699,20 @@ impl Harness {
         to_json(&report)
     }
 
+    /// Runs one local chat, completion, or extraction turn against the
+    /// configured Ollama or OpenAI-compatible model, optionally injecting
+    /// local Turso memory context and memory tools.
+    #[napi]
+    pub async fn run(
+        &self,
+        uid: String,
+        message: String,
+        opts: Option<ModelOptions>,
+    ) -> Result<ChatTurnResult> {
+        self.execute_turn(uid, message, opts.unwrap_or_default())
+            .await
+    }
+
     /// Runs one memory-augmented chat turn: retrieves prompt memories,
     /// exposes the five memory tools to the agent loop, and (by default)
     /// saves the exchange as a new memory pair.
@@ -374,17 +723,32 @@ impl Harness {
         message: String,
         opts: Option<ModelOptions>,
     ) -> Result<ChatTurnResult> {
+        self.execute_turn(uid, message, opts.unwrap_or_default())
+            .await
+    }
+}
+
+impl Harness {
+    async fn execute_turn(
+        &self,
+        uid: String,
+        message: String,
+        opts: ModelOptions,
+    ) -> Result<ChatTurnResult> {
         if message.trim().is_empty() {
             return Err(js_err("chat: message must not be empty"));
         }
-        let opts = opts.unwrap_or_default();
+        let variant = parse_variant(opts.variant.as_deref(), Variant::V2)?;
         let model = self.build_model(&opts)?;
         let store = Arc::clone(&self.store);
+        let include_memory_tools = opts.include_memory_tools.unwrap_or(true);
+        let use_composite = opts.use_composite.unwrap_or(true);
+        let save_memory = opts.save_memory.unwrap_or(true);
         let harness = ChatHarness::new(ChatOptions {
             model,
             memory: Some(Arc::clone(&store)),
             tools: Vec::new(),
-            include_memory_tools: true,
+            include_memory_tools,
         });
         let events = RecordingEvents::default();
         let result = harness
@@ -392,14 +756,23 @@ impl Harness {
                 RunRequest {
                     prepare: PrepareRequest {
                         user_id: uid,
+                        kg_id: opts.kg_id.clone().unwrap_or_default(),
                         session_id: opts.session_id.clone().unwrap_or_default(),
                         user_input: message,
-                        use_composite: true,
+                        system_prompt: opts.system_prompt.clone().unwrap_or_default(),
+                        long_term_limit: opts.long_term_limit.unwrap_or(0) as usize,
+                        short_term_limit: opts.short_term_limit.unwrap_or(0) as usize,
+                        variant,
+                        use_composite,
                         ..PrepareRequest::default()
                     },
                     max_turns: opts.max_turns.unwrap_or(0) as usize,
-                    save_memory: opts.save_memory.unwrap_or(true),
-                    source: "node".to_string(),
+                    save_memory,
+                    source: opts
+                        .source
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "node".to_string()),
+                    source_context: opts.source_context.unwrap_or_default(),
                     ..RunRequest::default()
                 },
                 &events,
@@ -412,6 +785,25 @@ impl Harness {
             .iter()
             .map(|c| c.cost.amount)
             .sum::<f64>();
+        let input_sum: i64 = result
+            .result
+            .costs
+            .iter()
+            .map(|c| c.usage.input_tokens)
+            .sum();
+        let output_sum: i64 = result
+            .result
+            .costs
+            .iter()
+            .map(|c| c.usage.output_tokens)
+            .sum();
+        let total_sum: i64 = result
+            .result
+            .costs
+            .iter()
+            .map(|c| c.usage.total_tokens)
+            .sum();
+        let has_usage = !result.result.costs.is_empty();
         let tool_calls = events
             .tool_calls
             .into_inner()
@@ -420,11 +812,13 @@ impl Harness {
             response: result.result.text,
             cost,
             tool_calls,
+            saved_memory_id: result.saved_memory.map(|m| m.id),
+            input_tokens: has_usage.then(|| saturate_u32(input_sum)),
+            output_tokens: has_usage.then(|| saturate_u32(output_sum)),
+            total_tokens: has_usage.then(|| saturate_u32(total_sum)),
         })
     }
-}
 
-impl Harness {
     /// Builds the chat model from `ModelOptions` (default: local Ollama with
     /// `gemma3:4b`).
     fn build_model(&self, opts: &ModelOptions) -> Result<Arc<dyn Model>> {
@@ -433,11 +827,27 @@ impl Harness {
             "ollama" => ChatModelConfig::ollama(
                 opts.base_url
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| self.ollama_base_url.clone()),
                 opts.model
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_OLLAMA_CHAT_MODEL.to_string()),
             ),
+            "openai-compatible" | "openai-compat" => {
+                let base_url = opts
+                    .base_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| js_err("openai-compatible requires baseUrl"))?;
+                let model = opts
+                    .model
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| js_err("openai-compatible requires a model name"))?;
+                let api_key = opts.api_key.clone().unwrap_or_default();
+                ChatModelConfig::openai_compat(base_url, api_key, model)
+            }
             "openrouter" => {
                 let api_key = opts
                     .api_key
@@ -450,6 +860,7 @@ impl Harness {
                 let model = opts
                     .model
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| js_err("openrouter requires a model name"))?;
                 ChatModelConfig::openrouter(api_key, model)
             }
@@ -457,19 +868,26 @@ impl Harness {
                 let base_url = opts
                     .base_url
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| js_err("vllm requires baseUrl"))?;
                 let model = opts
                     .model
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| js_err("vllm requires a model name"))?;
                 ChatModelConfig::vllm(base_url, model)
             }
             other => {
                 return Err(js_err(format!(
-                    "unknown provider {other:?}: expected \"ollama\", \"openrouter\", or \"vllm\""
+                    "unknown provider {other:?}: expected \"ollama\", \"openai-compatible\", \"openrouter\", or \"vllm\""
                 )))
             }
         };
-        config.build().map_err(js_err)
+        let params = ModelParams {
+            temperature: opts.temperature,
+            max_tokens: opts.max_tokens.map(u64::from),
+            seed: None,
+        };
+        config.build_with_params(params).map_err(js_err)
     }
 }

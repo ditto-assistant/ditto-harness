@@ -112,6 +112,21 @@ impl ChatModelConfig {
         }
     }
 
+    /// Generic OpenAI-compatible endpoint config (Ollama `/v1`, MLX,
+    /// LM Studio, llama.cpp, vLLM, Chutes, etc.). Empty `api_key` is valid
+    /// for local servers that do not require auth.
+    pub fn openai_compat(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> ChatModelConfig {
+        ChatModelConfig::OpenAiCompat {
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+        }
+    }
+
     /// Builds a [`Model`] backed by rig-core for this configuration with
     /// default sampling parameters. See [`ChatModelConfig::build_with_params`].
     pub fn build(&self) -> Result<Arc<dyn Model>> {
@@ -547,9 +562,19 @@ impl Default for OllamaEmbedder {
 impl OllamaEmbedder {
     /// Embedder with the default model ("embeddinggemma", 768 dims).
     pub fn new(base_url: impl Into<String>) -> OllamaEmbedder {
+        OllamaEmbedder::with_model(base_url, DEFAULT_EMBED_MODEL)
+    }
+
+    /// Embedder with an explicit Ollama model name (must emit 768-dim vectors).
+    pub fn with_model(base_url: impl Into<String>, model: impl Into<String>) -> OllamaEmbedder {
+        let model = model.into();
         OllamaEmbedder {
             base_url: base_url.into(),
-            model: DEFAULT_EMBED_MODEL.to_string(),
+            model: if model.trim().is_empty() {
+                DEFAULT_EMBED_MODEL.to_string()
+            } else {
+                model
+            },
             dims: DEFAULT_EMBED_DIMS,
             client: reqwest::Client::builder()
                 .timeout(EMBED_REQUEST_TIMEOUT)
@@ -641,6 +666,193 @@ impl Embedder for OllamaEmbedder {
         });
         Ok(EmbedResponse {
             embeddings: parsed.embeddings,
+            cost,
+            metadata: None,
+        })
+    }
+}
+
+/// OpenAI-compatible embeddings client (`POST {base_url}/embeddings`) for
+/// local servers (Ollama `/v1`, MLX, LM Studio, llama.cpp, vLLM) or hosted
+/// OpenAI-compatible APIs. Produces [`DEFAULT_EMBED_DIMS`]-dim vectors.
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatEmbedder {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub dims: usize,
+    /// When true, sends `"dimensions": self.dims` in the request JSON.
+    pub send_dimensions: bool,
+    client: reqwest::Client,
+}
+
+impl OpenAiCompatEmbedder {
+    /// Creates an OpenAI-compatible embedder with no API key and 768 dims.
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> OpenAiCompatEmbedder {
+        OpenAiCompatEmbedder {
+            base_url: base_url.into(),
+            api_key: String::new(),
+            model: model.into(),
+            dims: DEFAULT_EMBED_DIMS,
+            send_dimensions: false,
+            client: reqwest::Client::builder()
+                .timeout(EMBED_REQUEST_TIMEOUT)
+                .build()
+                .expect("build openai-compat embedder http client"),
+        }
+    }
+
+    /// Sets an optional Bearer API key (empty omits the Authorization header).
+    pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
+        self.api_key = api_key.into();
+        self
+    }
+
+    /// Sets whether to include `"dimensions": self.dims` in the request body.
+    pub fn with_dimensions_param(mut self, send_dimensions: bool) -> Self {
+        self.send_dimensions = send_dimensions;
+        self
+    }
+}
+
+#[derive(Serialize)]
+struct OpenAiEmbedRequestBody<'a> {
+    model: &'a str,
+    input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEmbedDatum {
+    #[serde(default)]
+    index: Option<usize>,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEmbedUsage {
+    #[serde(default)]
+    prompt_tokens: i64,
+    #[serde(default)]
+    total_tokens: i64,
+}
+
+#[derive(Deserialize)]
+struct OpenAiEmbedResponseBody {
+    #[serde(default)]
+    data: Vec<OpenAiEmbedDatum>,
+    #[serde(default)]
+    usage: Option<OpenAiEmbedUsage>,
+}
+
+#[async_trait]
+impl Embedder for OpenAiCompatEmbedder {
+    async fn embed(&self, req: EmbedRequest) -> Result<EmbedResponse> {
+        if req.texts.is_empty() {
+            return Ok(EmbedResponse::default());
+        }
+        if self.base_url.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "openai-compatible embedder requires base_url".into(),
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "openai-compatible embedder requires model".into(),
+            ));
+        }
+        let base = self.base_url.trim().trim_end_matches('/');
+        let url = if base.ends_with("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        };
+        let body = OpenAiEmbedRequestBody {
+            model: &self.model,
+            input: &req.texts,
+            dimensions: self.send_dimensions.then_some(self.dims),
+        };
+        let mut request = self.client.post(&url).json(&body);
+        if !self.api_key.is_empty() {
+            request = request.bearer_auth(&self.api_key);
+        }
+        let response = request.send().await.map_err(|err| {
+            Error::Embedding(format!(
+                "openai-compatible embed request to {url} failed: {err}"
+            ))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::Embedding(format!(
+                "openai-compatible embed request to {url} returned {status}"
+            )));
+        }
+        let mut parsed: OpenAiEmbedResponseBody = response.json().await.map_err(|err| {
+            Error::Embedding(format!(
+                "openai-compatible embed response decode failed: {err}"
+            ))
+        })?;
+        if parsed.data.len() != req.texts.len() {
+            return Err(Error::Embedding(format!(
+                "openai-compatible embed returned {} embeddings for {} texts",
+                parsed.data.len(),
+                req.texts.len()
+            )));
+        }
+        let any_indexed = parsed.data.iter().any(|d| d.index.is_some());
+        let all_indexed = parsed.data.iter().all(|d| d.index.is_some());
+        if any_indexed && !all_indexed {
+            return Err(Error::Embedding(format!(
+                "openai-compatible embed returned partially indexed data for {} texts",
+                req.texts.len()
+            )));
+        }
+        if all_indexed {
+            parsed.data.sort_by_key(|d| d.index.unwrap_or(usize::MAX));
+            if parsed
+                .data
+                .iter()
+                .enumerate()
+                .any(|(expected, datum)| datum.index != Some(expected))
+            {
+                return Err(Error::Embedding(format!(
+                    "openai-compatible embed returned duplicate or out-of-range indices for {} texts",
+                    req.texts.len()
+                )));
+            }
+        }
+        let mut embeddings = Vec::with_capacity(parsed.data.len());
+        for datum in parsed.data {
+            if datum.embedding.len() != self.dims {
+                return Err(Error::Embedding(format!(
+                    "openai-compatible embed returned {}-dim vector, expected {} (model {})",
+                    datum.embedding.len(),
+                    self.dims,
+                    self.model
+                )));
+            }
+            embeddings.push(datum.embedding);
+        }
+        let cost = parsed.usage.map(|u| {
+            let total = if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.prompt_tokens
+            };
+            CostedUsage {
+                usage: Usage {
+                    provider: "openai-compat".to_string(),
+                    model: self.model.clone(),
+                    input_tokens: u.prompt_tokens,
+                    output_tokens: 0,
+                    total_tokens: total,
+                },
+                cost: Cost::default(),
+            }
+        });
+        Ok(EmbedResponse {
+            embeddings,
             cost,
             metadata: None,
         })
@@ -1245,5 +1457,207 @@ mod tests {
             .expect("ollama embed");
         assert_eq!(resp.embeddings.len(), 2);
         assert_eq!(resp.embeddings[0].len(), DEFAULT_EMBED_DIMS);
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embedder_sorts_by_index_sends_auth_and_validates_dims() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_length = head
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_length {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let auth = head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("authorization")
+                    .then(|| value.trim().to_string())
+            });
+            let req_line = head.lines().next().unwrap_or_default().to_string();
+            let req_json: Value =
+                serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap();
+            let mut v0 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+            v0[0] = 1.0;
+            let mut v1 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+            v1[1] = 1.0;
+            // Deliberately return index 1 before index 0 to verify sorting.
+            let body = json!({
+                "object": "list",
+                "data": [
+                    {"object": "embedding", "index": 1, "embedding": v1},
+                    {"object": "embedding", "index": 0, "embedding": v0}
+                ],
+                "usage": {"prompt_tokens": 7, "total_tokens": 7}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+            let _ = tx.send((req_line, auth, req_json));
+        });
+
+        let embedder = OpenAiCompatEmbedder::new(&base_url, "nomic-embed-text")
+            .with_api_key("local-secret")
+            .with_dimensions_param(true);
+        let resp = embedder
+            .embed(EmbedRequest {
+                texts: vec!["first".into(), "second".into()],
+            })
+            .await
+            .expect("openai-compat embed");
+        assert_eq!(resp.embeddings.len(), 2);
+        assert_eq!(resp.embeddings[0][0], 1.0);
+        assert_eq!(resp.embeddings[1][1], 1.0);
+        assert_eq!(resp.cost.expect("usage").usage.total_tokens, 7);
+
+        let (req_line, auth, req_json) = rx.await.unwrap();
+        assert!(req_line.starts_with("POST /v1/embeddings "), "{req_line}");
+        assert_eq!(auth.as_deref(), Some("Bearer local-secret"));
+        assert_eq!(req_json["model"], "nomic-embed-text");
+        assert_eq!(req_json["dimensions"], DEFAULT_EMBED_DIMS);
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embedder_rejects_wrong_dimensions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = json!({
+                "data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let embedder = OpenAiCompatEmbedder::new(&base_url, "bad-dims");
+        let err = embedder
+            .embed(EmbedRequest {
+                texts: vec!["hello".into()],
+            })
+            .await
+            .expect_err("must reject wrong dims");
+        assert!(err.to_string().contains("3-dim"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn openai_compat_embedder_accepts_omitted_indices_and_rejects_mixed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(body: String) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            });
+            base_url
+        }
+
+        let mut v0 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+        v0[0] = 1.0;
+        let mut v1 = vec![0.0f32; DEFAULT_EMBED_DIMS];
+        v1[1] = 1.0;
+
+        // Omitted indices preserve server response order.
+        let unindexed_url = serve_once(
+            json!({
+                "data": [
+                    {"embedding": v0},
+                    {"embedding": v1}
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let embedder = OpenAiCompatEmbedder::new(&unindexed_url, "nomic-embed-text");
+        let resp = embedder
+            .embed(EmbedRequest {
+                texts: vec!["first".into(), "second".into()],
+            })
+            .await
+            .expect("omitted indices must preserve order");
+        assert_eq!(resp.embeddings.len(), 2);
+        assert_eq!(resp.embeddings[0][0], 1.0);
+        assert_eq!(resp.embeddings[1][1], 1.0);
+
+        // Mixed indexed/unindexed responses are rejected.
+        let mixed_url = serve_once(
+            json!({
+                "data": [
+                    {"index": 0, "embedding": v0},
+                    {"embedding": v1}
+                ]
+            })
+            .to_string(),
+        )
+        .await;
+        let err = OpenAiCompatEmbedder::new(&mixed_url, "nomic-embed-text")
+            .embed(EmbedRequest {
+                texts: vec!["first".into(), "second".into()],
+            })
+            .await
+            .expect_err("mixed indices must fail");
+        assert!(err.to_string().contains("partially indexed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn chat_model_config_openai_compat_runs_against_local_stub() {
+        let (base_url, _rx) = one_shot_openai_stub().await;
+        let model = ChatModelConfig::openai_compat(base_url, "", "local-mlx-model")
+            .build()
+            .expect("build openai_compat model");
+        let chunk = model.next(&[user("hi")], &[]).await.expect("next");
+        assert_eq!(chunk.text, "ok");
     }
 }

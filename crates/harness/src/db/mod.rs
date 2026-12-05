@@ -27,6 +27,7 @@
 //! `firestore_pair_id`, or excluding by row UUID, silently matches nothing.
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::types::{Error, Result};
 
@@ -483,6 +484,53 @@ impl Db {
         }
         Ok(out)
     }
+
+    /// Returns row counts for `memory_pairs`, `subjects`, and
+    /// `subject_memory_pair_links`, either globally (`user_id == None`) or
+    /// scoped to one user.
+    pub async fn stats(&self, user_id: Option<&str>) -> Result<DbStats> {
+        let conn = self.connection()?;
+        let (sql, args): (&str, Vec<turso::Value>) = match user_id {
+            Some(uid) => (
+                "SELECT
+                    (SELECT COUNT(*) FROM memory_pairs WHERE user_id = ?) AS memory_pairs,
+                    (SELECT COUNT(*) FROM subjects WHERE user_id = ?) AS subjects,
+                    (SELECT COUNT(*) FROM subject_memory_pair_links WHERE user_id = ?) AS subject_links",
+                vec![
+                    turso::Value::Text(uid.to_string()),
+                    turso::Value::Text(uid.to_string()),
+                    turso::Value::Text(uid.to_string()),
+                ],
+            ),
+            None => (
+                "SELECT
+                    (SELECT COUNT(*) FROM memory_pairs) AS memory_pairs,
+                    (SELECT COUNT(*) FROM subjects) AS subjects,
+                    (SELECT COUNT(*) FROM subject_memory_pair_links) AS subject_links",
+                Vec::new(),
+            ),
+        };
+        let mut rows = conn.query(sql, args).await?;
+        let Some(row) = rows.next().await? else {
+            return Err(Error::Other("stats query returned no rows".to_string()));
+        };
+        let (memory_pairs, subjects, subject_links) =
+            (get_i64(&row, 0)?, get_i64(&row, 1)?, get_i64(&row, 2)?);
+        Ok(DbStats {
+            memory_pairs,
+            subjects,
+            subject_links,
+        })
+    }
+}
+
+/// Summary row counts returned by [`Db::stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbStats {
+    pub memory_pairs: i64,
+    pub subjects: i64,
+    pub subject_links: i64,
 }
 
 /// SELECT column list shared by every memory-pair query (similarity, when
@@ -1286,6 +1334,60 @@ mod tests {
             (rows[0].similarity - 1.0 / 2f64.sqrt()).abs() < 1e-5,
             "similarity = {}",
             rows[0].similarity
+        );
+    }
+
+    #[tokio::test]
+    async fn db_stats_counts_global_and_per_user() {
+        let db = Db::open_memory().await.expect("open");
+        db.upsert_user("u1").await.expect("u1");
+        db.upsert_user("u2").await.expect("u2");
+
+        let p1 = db
+            .create_memory_pair(pair_params("u1", "p1", "2026-01-01T00:00:00Z"))
+            .await
+            .expect("p1");
+        db.create_memory_pair(pair_params("u2", "p2", "2026-01-01T00:00:00Z"))
+            .await
+            .expect("p2");
+        let s1 = db
+            .upsert_subject(UpsertSubjectParams {
+                user_id: "u1".to_string(),
+                kg_id: "user_memories_u1".to_string(),
+                subject_text: "rust".to_string(),
+                description_text: "systems language".to_string(),
+                is_key_subject: true,
+                embedding: None,
+            })
+            .await
+            .expect("s1");
+        db.link_subject_memory_pair(&s1.id, &p1.id, "u1", "user_memories_u1")
+            .await
+            .expect("link");
+
+        assert_eq!(
+            db.stats(None).await.expect("global stats"),
+            DbStats {
+                memory_pairs: 2,
+                subjects: 1,
+                subject_links: 1,
+            }
+        );
+        assert_eq!(
+            db.stats(Some("u1")).await.expect("u1 stats"),
+            DbStats {
+                memory_pairs: 1,
+                subjects: 1,
+                subject_links: 1,
+            }
+        );
+        assert_eq!(
+            db.stats(Some("u2")).await.expect("u2 stats"),
+            DbStats {
+                memory_pairs: 1,
+                subjects: 0,
+                subject_links: 0,
+            }
         );
     }
 }
