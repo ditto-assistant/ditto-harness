@@ -109,6 +109,12 @@ Extension points (trait -> what you replace):
 the loadable learned implementation.
 - `retrieval::Reranker`: optional second-stage rerank over the composite
 pool.
+- `retrieval::ContextPacketProvider` / `local_models`: versioned, checksum-verified
+  `LocalModelManifest` contract (`schemas/local-model-manifest.v1.schema.json`) and
+  local runtime resolver/client (`LocalModelResolver`, `LocalModelClient`) for
+  dropping SN118 winning open-weight models served by Ollama or OpenAI-compatible
+  local servers (llama.cpp, MLX, vLLM) into the retrieval / context-packet seam
+  with zero code changes.
 - `types::Model`: the chat model driving the agent loop.
 - `agent::EventHandler`: streaming observer for loop events.
 
@@ -131,6 +137,16 @@ cargo run -p ditto-harness-cli -- dream --db mem.db --user quinn
 
 # Run one memory-augmented chat turn through the agent loop:
 cargo run -p ditto-harness-cli -- chat --db mem.db --user quinn --message "What do you remember about my hobbies?"
+
+# Validate an SN118 local open-weight model manifest and verify its artifact SHA-256:
+cargo run -p ditto-harness-cli -- model validate --manifest ./cpm-manifest.json --artifact ./cpm-q8.gguf
+
+# Inspect resolved local runtime settings (Ollama / llama.cpp / MLX / vLLM):
+cargo run -p ditto-harness-cli -- model inspect --manifest ./cpm-manifest.json
+
+# Wire a validated local SN118 context-packet model into retrieval with zero code changes:
+cargo run -p ditto-harness-cli -- search --db mem.db --user quinn --query "hiking" \
+  --context-manifest ./cpm-manifest.json --context-base-url http://127.0.0.1:8080/v1
 ```
 
 `--provider openrouter` (requires `OPENROUTER_API_KEY`) and `--provider vllm`

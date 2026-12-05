@@ -38,6 +38,10 @@ use serde::{Deserialize, Serialize};
 use crate::db::Db;
 use crate::types::{is_zero_f64, Error, Result};
 
+pub use crate::local_models::{
+    ContextPacket, ContextPacketDecision, ContextPacketProvider, ContextPacketRequest,
+    ContextPacketReranker, ExtractedSpan, DEFAULT_CONTEXT_PACKET_BUDGET_TOKENS,
+};
 pub use features::{
     extract_auxiliary_features, extract_auxiliary_features_context, AuxFeatureContext,
     AUX_FEATURE_DIM, LEGACY_AUX_FEATURE_DIM,

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 
 use ditto_harness::db::Db;
+use ditto_harness::local_models::{LocalModelResolver, LocalRuntimeOptions};
 use ditto_harness::memory::{Store, StoreOptions};
 use ditto_harness::models::{
     ChatModelConfig, OllamaEmbedder, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OLLAMA_CHAT_MODEL,
@@ -30,17 +31,40 @@ pub(crate) fn build_embedder(common: &Common) -> OllamaEmbedder {
 }
 
 /// Opens (creating if needed) the database and wraps it in a memory store
-/// with the Ollama embedder.
+/// with the Ollama embedder and optional manifest-pinned local context-packet
+/// model.
 pub(crate) async fn open_store(common: &Common) -> anyhow::Result<Arc<Store>> {
     let db = Db::open(&common.db)
         .await
         .with_context(|| format!("open database {}", common.db))?;
-    Ok(Arc::new(Store::new(StoreOptions {
+    let mut store = Store::new(StoreOptions {
         db: Arc::new(db),
         embedder: Arc::new(build_embedder(common)),
         predictor: None,
         reranker: None,
-    })))
+    });
+    if let Some(manifest_path) = &common.context_manifest {
+        let resolved = LocalModelResolver::resolve_from_file(
+            manifest_path,
+            LocalRuntimeOptions {
+                base_url: common.context_base_url.clone(),
+                artifact_path: common.context_artifact.clone(),
+                ..LocalRuntimeOptions::default()
+            },
+        )
+        .with_context(|| {
+            format!(
+                "load local context-packet manifest {}",
+                manifest_path.display()
+            )
+        })?;
+        let budget = resolved.budget_tokens;
+        let provider = resolved
+            .build_context_packet_provider()
+            .context("build local context-packet provider")?;
+        store = store.with_context_packet_provider(provider, budget);
+    }
+    Ok(Arc::new(store))
 }
 
 /// Builds the chat model from `--provider` / `--model` / `--base-url`.

@@ -73,6 +73,21 @@ export declare class Harness {
   chat(uid: string, message: string, opts?: ModelOptions | undefined | null): Promise<ChatTurnResult>
 }
 
+/**
+ * Returns the strict permissive open-weight SPDX license allowlist accepted by
+ * `LocalModelManifest`.
+ */
+export declare function allowedOpenWeightLicenses(): Array<string>
+
+/** Result of [`verify_local_model_artifact`]. */
+export interface ArtifactVerificationResult {
+  path: string
+  expectedSha256: string
+  actualSha256: string
+  bytes: number
+  verified: boolean
+}
+
 /** Result of one [`Harness::chat`] or [`Harness::run`] turn. */
 export interface ChatTurnResult {
   /** Final assistant text. */
@@ -93,6 +108,23 @@ export interface ChatTurnResult {
 
 /** Returns the ditto-harness crate version. */
 export declare function harnessVersion(): string
+
+/**
+ * Loads and validates a `LocalModelManifest` JSON file from disk. When
+ * `artifactPath` is provided, also verifies the local artifact file's SHA-256
+ * digest against `manifest.sha256` before returning the manifest JSON.
+ */
+export declare function loadLocalModelManifest(manifestPath: string, artifactPath?: string | undefined | null): any
+
+/** Result of [`validate_local_model_manifest`]. */
+export interface LocalModelManifestValidation {
+  /** True when the manifest JSON parsed and passed every contract invariant. */
+  valid: boolean
+  /** Human-readable validation failures (empty when `valid` is true). */
+  errors: Array<string>
+  /** Parsed manifest JSON when valid (or when JSON deserialized before semantic checks). */
+  manifest?: any
+}
 
 /**
  * Chat-model selection shared by [`Harness::dream`], [`Harness::chat`], and
@@ -188,6 +220,16 @@ export interface OpenOptions {
    * learned V2 composite ranking.
    */
   mlpWeightsPath?: string
+  /**
+   * Optional path to a validated SN118 `LocalModelManifest` JSON file
+   * (`context_packet`, `reranker`, or `extractor`) wired into composite
+   * retrieval / context-packet building.
+   */
+  contextModelManifestPath?: string
+  /** Optional local server base URL override for `contextModelManifestPath`. */
+  contextModelBaseUrl?: string
+  /** Optional local weights file path to SHA-256 verify for `contextModelManifestPath`. */
+  contextModelArtifactPath?: string
 }
 
 /** Options for [`Harness::prepare`]. */
@@ -246,3 +288,16 @@ export interface SearchOptions {
   /** Public pair ids to exclude from results. */
   excludePairIds?: Array<string>
 }
+
+/**
+ * Parses and validates a `LocalModelManifest` JSON string without throwing on
+ * schema or policy violations; inspect `valid` and `errors`.
+ */
+export declare function validateLocalModelManifest(manifestJson: string): LocalModelManifestValidation
+
+/**
+ * Asynchronously validates a `LocalModelManifest` file and verifies that
+ * `artifactPath` matches `manifest.sha256` on a background thread so large
+ * GGUF/MLX weights do not block the Node.js event loop.
+ */
+export declare function verifyLocalModelArtifact(manifestPath: string, artifactPath: string): Promise<ArtifactVerificationResult>

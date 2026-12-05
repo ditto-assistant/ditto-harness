@@ -587,4 +587,8 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding
 module.exports.Harness = nativeBinding.Harness
+module.exports.allowedOpenWeightLicenses = nativeBinding.allowedOpenWeightLicenses
 module.exports.harnessVersion = nativeBinding.harnessVersion
+module.exports.loadLocalModelManifest = nativeBinding.loadLocalModelManifest
+module.exports.validateLocalModelManifest = nativeBinding.validateLocalModelManifest
+module.exports.verifyLocalModelArtifact = nativeBinding.verifyLocalModelArtifact

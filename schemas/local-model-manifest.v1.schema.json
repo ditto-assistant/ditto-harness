@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heyditto.ai/schemas/ditto-local-model-manifest-v1.schema.json",
+  "title": "Ditto Local Model Manifest v1",
+  "description": "Versioned, checksum-verified runtime contract for dropping SN118 winning open-weight models into ditto-harness and ditto-app personal nodes.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "model_id",
+    "sn118_epoch",
+    "hf_repo",
+    "revision",
+    "role",
+    "format",
+    "sha256",
+    "quantization",
+    "context_window",
+    "memory_mb_estimate",
+    "license"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "ditto-local-model-manifest-v1",
+      "description": "Contract schema identifier."
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$",
+      "description": "Stable identifier for this promoted model artifact (no whitespace or path traversal)."
+    },
+    "sn118_epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "SN118 competition epoch/season that produced this model (0 reserved for Ditto reference baselines)."
+    },
+    "hf_repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+      "description": "Public Hugging Face mirror or source repository in owner/name form."
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Immutable 40-character lowercase hexadecimal Git commit SHA."
+    },
+    "role": {
+      "type": "string",
+      "enum": ["context_packet", "reranker", "extractor", "chat"],
+      "description": "Runtime slot this model fills inside ditto-harness."
+    },
+    "format": {
+      "type": "string",
+      "enum": ["gguf", "onnx", "ollama", "openai_compatible"],
+      "description": "Local packaging or serving transport format."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase SHA-256 hex digest of the local artifact file or pinned model archive."
+    },
+    "quantization": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Quantization profile (e.g. Q8_0, Q6_K, mlx-8bit, mlx-6bit, bf16, fp16)."
+    },
+    "context_window": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Maximum supported input context window in tokens."
+    },
+    "memory_mb_estimate": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Estimated resident memory footprint in MiB for hardware tier scheduling."
+    },
+    "license": {
+      "type": "string",
+      "enum": [
+        "Apache-2.0",
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "Unlicense",
+        "CC0-1.0",
+        "0BSD",
+        "BSL-1.0",
+        "Zlib"
+      ],
+      "description": "SPDX identifier from the strict permissive open-weight allowlist. Copyleft (GPL/AGPL/LGPL), non-commercial, and proprietary licenses are rejected."
+    },
+    "base_model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional base model identifier (e.g. Qwen/Qwen3.5-0.8B)."
+    },
+    "weights_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Optional canonical safetensors digest from SN118 screening before quantization."
+    },
+    "commitment_block": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional Bittensor on-chain commitment block number (dcpm1:<manifest_sha256>)."
+    },
+    "budget_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional default context-packet token budget (defaults to 2048)."
+    },
+    "description": {
+      "type": "string",
+      "description": "Optional human-readable model summary."
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Optional local runtime endpoint configuration for zero-code drop-in resolution.",
+      "properties": {
+        "base_url": {
+          "type": "string",
+          "description": "Local server base URL (e.g. http://localhost:11434 or http://127.0.0.1:8080/v1)."
+        },
+        "served_model": {
+          "type": "string",
+          "description": "Model name/tag advertised by the local server (defaults to model_id)."
+        },
+        "api_key_env": {
+          "type": "string",
+          "description": "Optional environment variable name holding a bearer token for local proxies."
+        },
+        "artifact_path": {
+          "type": "string",
+          "description": "Optional path to the local weights file for SHA-256 verification (relative to manifest directory when relative)."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional per-request timeout in milliseconds."
+        }
+      }
+    }
+  }
+}
