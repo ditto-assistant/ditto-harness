@@ -255,7 +255,11 @@ impl Store {
         }
 
         let embed_resp = self.embed_texts(std::slice::from_ref(&req.query)).await?;
-        let embedding = embedding_at(&embed_resp, 0).unwrap_or_default();
+        let embedding = embedding_at(&embed_resp, 0).ok_or_else(|| {
+            Error::InvalidArgument(
+                "embedder returned no embedding for the context-packet query".to_string(),
+            )
+        })?;
         let (weights, _intent) = self
             .predict_weights(&req.query, &embedding, &req.session_id)
             .await?;
@@ -309,7 +313,11 @@ impl Store {
                     query: req.query,
                     candidates,
                     max_items: requested_limit,
-                    budget_tokens,
+                    budget_tokens: if budget_tokens == 0 {
+                        usize::MAX
+                    } else {
+                        budget_tokens
+                    },
                 })
                 .await;
         }

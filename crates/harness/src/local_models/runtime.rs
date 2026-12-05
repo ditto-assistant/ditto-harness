@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::models::{ChatModelConfig, DEFAULT_OLLAMA_BASE_URL};
 use crate::retrieval::Reranker;
@@ -36,7 +36,7 @@ pub const DEFAULT_OPENAI_COMPAT_LOCAL_URL: &str = "http://127.0.0.1:8080/v1";
 pub const DEFAULT_LOCAL_MODEL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolved local server transport.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalRuntimeBackend {
     Ollama {
@@ -51,8 +51,30 @@ pub enum LocalRuntimeBackend {
     },
 }
 
+impl std::fmt::Debug for LocalRuntimeBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ollama { base_url, model } => f
+                .debug_struct("LocalRuntimeBackend::Ollama")
+                .field("base_url", base_url)
+                .field("model", model)
+                .finish(),
+            Self::OpenAiCompatible {
+                base_url,
+                model,
+                api_key,
+            } => f
+                .debug_struct("LocalRuntimeBackend::OpenAiCompatible")
+                .field("base_url", base_url)
+                .field("model", model)
+                .field("api_key", &api_key.as_ref().map(|_| "[redacted]"))
+                .finish(),
+        }
+    }
+}
+
 /// Caller overrides when resolving a [`LocalModelManifest`] into a local runtime.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalRuntimeOptions {
     /// Override for the local server base URL (takes precedence over `manifest.runtime.base_url`).
     pub base_url: Option<String>,
@@ -69,6 +91,20 @@ pub struct LocalRuntimeOptions {
     pub timeout: Option<Duration>,
     /// Optional token budget override (`0` / `None` -> manifest `budget_tokens` or 2,048).
     pub budget_tokens: Option<usize>,
+}
+
+impl std::fmt::Debug for LocalRuntimeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRuntimeOptions")
+            .field("base_url", &self.base_url)
+            .field("served_model", &self.served_model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("artifact_path", &self.artifact_path)
+            .field("verify_artifact", &self.verify_artifact)
+            .field("timeout", &self.timeout)
+            .field("budget_tokens", &self.budget_tokens)
+            .finish()
+    }
 }
 
 impl Default for LocalRuntimeOptions {
@@ -332,6 +368,7 @@ impl LocalModelClient {
         manifest.validate()?;
         let http = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| Error::Model(format!("build local model http client: {err}")))?;
         Ok(Self {
@@ -598,18 +635,25 @@ impl ContextPacketProvider for LocalModelClient {
         let formatted_docs: Vec<String> =
             req.candidates.iter().map(format_memory_candidate).collect();
 
-        let candidates_json: Vec<Value> = req
-            .candidates
-            .iter()
-            .zip(formatted_docs.iter())
-            .map(|(mem, doc)| {
-                json!({
-                    "pair_id": mem.id,
-                    "estimated_tokens": estimate_tokens(doc),
-                    "text": doc,
-                })
-            })
-            .collect();
+        let context_input_budget = (self.manifest.context_window as usize)
+            .saturating_sub(estimate_tokens(&req.query))
+            .saturating_sub(1024);
+        let (candidates_json, _) = req.candidates.iter().zip(formatted_docs.iter()).fold(
+            (Vec::new(), 0usize),
+            |(mut out, used_tokens), (mem, doc)| {
+                let tokens = estimate_tokens(doc);
+                if tokens <= context_input_budget.saturating_sub(used_tokens) {
+                    out.push(json!({
+                        "pair_id": mem.id,
+                        "estimated_tokens": tokens,
+                        "text": doc,
+                    }));
+                    (out, used_tokens.saturating_add(tokens))
+                } else {
+                    (out, used_tokens)
+                }
+            },
+        );
 
         let user_payload = serde_json::to_string(&json!({
             "query": req.query,
@@ -667,7 +711,7 @@ impl ContextPacketProvider for LocalModelClient {
                 })
                 .collect();
             let score = if raw.score.is_finite() {
-                raw.score
+                raw.score.clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -967,7 +1011,7 @@ mod tests {
             req_line.starts_with("POST /v1/chat/completions "),
             "req_line={req_line}"
         );
-        let sent: Value = serde_json::from_str(&req_body).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&req_body).unwrap();
         assert_eq!(sent["model"], "sn118-cpm-local");
 
         assert_eq!(packet.memories.len(), 1);
@@ -1055,7 +1099,7 @@ mod tests {
             req_line.starts_with("POST /api/chat "),
             "req_line={req_line}"
         );
-        let sent: Value = serde_json::from_str(&req_body).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&req_body).unwrap();
         assert_eq!(sent["model"], "ditto-cpm-e14:q8");
         assert_eq!(sent["stream"], false);
 
@@ -1212,6 +1256,23 @@ mod tests {
         assert!(
             !serialized.contains("super-secret-local-token") && !serialized.contains("api_key"),
             "api_key must not serialize: {serialized}"
+        );
+        let debug_resolved = format!("{resolved:?}");
+        assert!(
+            !debug_resolved.contains("super-secret-local-token")
+                && debug_resolved.contains("[redacted]"),
+            "api_key must be redacted in Debug: {debug_resolved}"
+        );
+        let debug_opts = format!(
+            "{:?}",
+            LocalRuntimeOptions {
+                api_key: Some("super-secret-local-token".into()),
+                ..LocalRuntimeOptions::default()
+            }
+        );
+        assert!(
+            !debug_opts.contains("super-secret-local-token") && debug_opts.contains("[redacted]"),
+            "opts.api_key must be redacted in Debug: {debug_opts}"
         );
     }
 }
