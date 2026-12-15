@@ -173,11 +173,15 @@ pub struct VerifiedRoster {
 }
 
 impl VerifiedRoster {
-    /// The device's record if it may author envelopes at `epoch`.
+    /// The device's record if it may author envelopes at `epoch`: it was
+    /// enrolled at or before `epoch` and not revoked at or before it. A
+    /// device enrolled at a later epoch is [`SyncError::UnknownDevice`] for
+    /// earlier epochs.
     pub fn authorized_device(&self, device_id: &DeviceId, epoch: u32) -> SyncResult<&DeviceRecord> {
         let rec = self
             .devices
             .get(device_id)
+            .filter(|rec| epoch >= rec.added_at_epoch)
             .ok_or_else(|| SyncError::UnknownDevice(device_id.to_hex()))?;
         if let Some(revoked_at_epoch) = rec.revoked_at_epoch {
             if epoch >= revoked_at_epoch {
@@ -190,11 +194,12 @@ impl VerifiedRoster {
         Ok(rec)
     }
 
-    /// Devices that should receive the epoch key for `epoch`.
+    /// Devices that should receive the epoch key for `epoch`: enrolled at or
+    /// before `epoch` and not revoked at or before it.
     pub fn active_devices(&self, epoch: u32) -> Vec<&DeviceRecord> {
         self.devices
             .values()
-            .filter(|d| d.revoked_at_epoch.is_none_or(|r| epoch < r))
+            .filter(|d| epoch >= d.added_at_epoch && d.revoked_at_epoch.is_none_or(|r| epoch < r))
             .collect()
     }
 }
@@ -501,5 +506,53 @@ pub(crate) mod tests {
         let err = verify_roster_chain("u", &root_pub, truncated, Some(&pin)).unwrap_err();
         assert!(err.to_string().contains("truncated"), "{err}");
         assert!(verify_roster_chain("u", &root_pub, &entries, Some(&pin)).is_ok());
+    }
+
+    #[test]
+    fn device_is_not_authorized_before_its_enrollment_epoch() {
+        let root_pub = root().verifying_key().to_bytes();
+        let (mut entries, a, _) = two_device_roster("u");
+        // A enrolls C at epoch 5.
+        let c = device(3);
+        entries.push(
+            RosterEntry::sign_next(
+                "u",
+                entries.last(),
+                RosterAction::Add,
+                c.id,
+                c.sign.verifying_key().to_bytes(),
+                c.kem_pub,
+                5,
+                RosterSigner::Device(a.id),
+                &a.sign,
+            )
+            .unwrap(),
+        );
+        let r = verify_roster_chain("u", &root_pub, &entries, None).unwrap();
+
+        // C cannot author envelopes for an epoch before it was enrolled ...
+        for epoch in [0, 1, 4] {
+            assert_eq!(
+                r.authorized_device(&c.id, epoch).unwrap_err().code(),
+                "UnknownDevice",
+                "epoch {epoch}"
+            );
+        }
+        assert!(r.authorized_device(&c.id, 5).is_ok());
+        assert!(r.authorized_device(&c.id, 6).is_ok());
+
+        // ... and does not receive earlier epoch keys.
+        let ids = |epoch| {
+            r.active_devices(epoch)
+                .iter()
+                .map(|d| d.device_id)
+                .collect::<Vec<_>>()
+        };
+        assert!(!ids(4).contains(&c.id));
+        assert_eq!(ids(4).len(), 2);
+        assert!(ids(5).contains(&c.id));
+        assert_eq!(ids(5).len(), 3);
+        // A and B (enrolled at epoch 1) are not authorized for epoch 0.
+        assert!(ids(0).is_empty());
     }
 }

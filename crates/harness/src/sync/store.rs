@@ -787,4 +787,60 @@ mod tests {
         assert_eq!(get_opt_text(&row, 1).unwrap().as_deref(), Some("synced"));
         assert!(rows.next().await.unwrap().is_none());
     }
+
+    #[tokio::test]
+    async fn legacy_v4_rows_are_resolved_by_canonical_spelling() {
+        let db = Db::open_memory().await.unwrap();
+        db.upsert_user("u").await.unwrap();
+        let conn = db.connection().unwrap();
+        conn.execute(
+            "INSERT INTO subjects (id, user_id, kg_id, subject_text) VALUES ('legacy-v4', 'u', 'user_memories_u', 'Rust Lang')",
+            (),
+        )
+        .await
+        .unwrap();
+        // Same canonical subject in another knowledge graph is not a match.
+        conn.execute(
+            "INSERT INTO subjects (id, user_id, kg_id, subject_text) VALUES ('other-kg', 'u', 'other_kg', 'rust lang')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        // Sync apply with a different case/whitespace spelling reuses the row.
+        let mut c = HybridClock::new(DeviceId([7; 16]));
+        db.apply_sync_ops(&[SyncOp::SubjectUpsert {
+            hlc: c.tick(1),
+            record: subject("u", "rust  lang", "synced"),
+        }])
+        .await
+        .unwrap();
+
+        // So does a local upsert.
+        let local = db
+            .upsert_subject(crate::db::UpsertSubjectParams {
+                user_id: "u".to_string(),
+                kg_id: "user_memories_u".to_string(),
+                subject_text: " RUST lang ".to_string(),
+                description_text: String::new(),
+                is_key_subject: true,
+                embedding: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(local.id, "legacy-v4");
+        assert_eq!(local.subject_text, "Rust Lang", "stored spelling kept");
+
+        let mut rows = conn
+            .query(
+                "SELECT id, description_text FROM subjects WHERE kg_id = 'user_memories_u'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(get_text(&row, 0).unwrap(), "legacy-v4");
+        assert_eq!(get_opt_text(&row, 1).unwrap().as_deref(), Some("synced"));
+        assert!(rows.next().await.unwrap().is_none(), "no duplicate row");
+    }
 }

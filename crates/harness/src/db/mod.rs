@@ -270,8 +270,8 @@ impl Db {
     ///
     /// New rows get the deterministic UUIDv5 from
     /// [`crate::sync::ids::subject_row_id`]. An existing row (matched by that
-    /// id, or by the exact `(user_id, kg_id, subject_text)` for rows that
-    /// predate v5 ids) is updated in place and keeps its stored spelling:
+    /// id, or for rows that predate v5 ids by `(user_id, kg_id)` and the same
+    /// canonical subject text) is updated in place and keeps its stored spelling:
     /// COALESCE non-empty description, OR the key flag, COALESCE embedding,
     /// refresh updated_at. Returns the stored row.
     pub async fn upsert_subject(&self, params: UpsertSubjectParams) -> Result<SubjectRow> {
@@ -646,7 +646,8 @@ fn push_not_in_clause(
 }
 
 /// Finds the local row id of a subject: first by its deterministic id, then
-/// by the exact `(user_id, kg_id, subject_text)` (rows that predate v5 ids).
+/// (rows that predate v5 ids) by the exact `(user_id, kg_id, subject_text)`,
+/// then by any row in `(user_id, kg_id)` with the same canonical text.
 pub(crate) async fn resolve_subject_id(
     conn: &turso::Connection,
     det_id: &str,
@@ -668,20 +669,41 @@ pub(crate) async fn resolve_subject_id(
             return Ok(Some(get_text(&row, 0)?));
         }
     }
+    {
+        let mut rows = conn
+            .query(
+                "SELECT id FROM subjects WHERE user_id = ? AND kg_id = ? AND subject_text = ?",
+                (
+                    turso::Value::Text(user_id.to_string()),
+                    turso::Value::Text(kg_id.to_string()),
+                    turso::Value::Text(subject_text.to_string()),
+                ),
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            return Ok(Some(get_text(&row, 0)?));
+        }
+    }
+    // A legacy row may be spelled differently but be the same canonical
+    // subject (`"Rust Lang"` vs `"rust  lang"`). Canonicalization is Unicode
+    // lowercase + whitespace folding, which SQL cannot express, so compare
+    // in Rust. Ordered by id so the choice is stable if several match.
+    let needle = crate::sync::ids::canonical_subject_text(subject_text);
     let mut rows = conn
         .query(
-            "SELECT id FROM subjects WHERE user_id = ? AND kg_id = ? AND subject_text = ?",
+            "SELECT id, subject_text FROM subjects WHERE user_id = ? AND kg_id = ? ORDER BY id",
             (
                 turso::Value::Text(user_id.to_string()),
                 turso::Value::Text(kg_id.to_string()),
-                turso::Value::Text(subject_text.to_string()),
             ),
         )
         .await?;
-    match rows.next().await? {
-        Some(row) => Ok(Some(get_text(&row, 0)?)),
-        None => Ok(None),
+    while let Some(row) = rows.next().await? {
+        if crate::sync::ids::canonical_subject_text(&get_text(&row, 1)?) == needle {
+            return Ok(Some(get_text(&row, 0)?));
+        }
     }
+    Ok(None)
 }
 
 /// `NULLIF(arg, '')` equivalent: empty strings are stored as NULL.

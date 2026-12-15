@@ -160,29 +160,49 @@ impl HybridClock {
     }
 
     /// Merges a received stamp so later local stamps sort after it.
-    /// Rejects stamps more than `max_drift_ms` ahead of `wall_ms`.
+    ///
+    /// Rejects stamps more than `max_drift_ms` ahead of `wall_ms`, and never
+    /// returns a stamp past that same ceiling: when merging would overflow
+    /// the logical counter and push `physical_ms` past `wall_ms +
+    /// max_drift_ms` (a remote at the ceiling with a saturated logical
+    /// counter), it returns [`SyncError::ClockDrift`] instead, so a peer with
+    /// the same wall time and drift bound never fails its drift check on a
+    /// stamp this clock issued. Honest clocks never come near `u32::MAX`
+    /// logical ticks in one millisecond; this only stops a crafted stamp.
+    /// On error the clock is left unchanged.
     pub fn observe(&mut self, remote: &Hlc, wall_ms: u64) -> SyncResult<Hlc> {
-        if remote.physical_ms > wall_ms.saturating_add(self.max_drift_ms) {
+        let ceiling = wall_ms.saturating_add(self.max_drift_ms);
+        if remote.physical_ms > ceiling {
             return Err(SyncError::ClockDrift {
                 remote_ms: remote.physical_ms,
                 local_ms: wall_ms,
                 max_drift_ms: self.max_drift_ms,
             });
         }
-        let max_phys = wall_ms.max(self.physical_ms).max(remote.physical_ms);
-        if max_phys == self.physical_ms && max_phys == remote.physical_ms {
-            self.logical = self.logical.max(remote.logical);
-            self.bump_logical();
-        } else if max_phys == self.physical_ms {
-            self.bump_logical();
+        let mut next = self.clone();
+        let max_phys = wall_ms.max(next.physical_ms).max(remote.physical_ms);
+        if max_phys == next.physical_ms && max_phys == remote.physical_ms {
+            next.logical = next.logical.max(remote.logical);
+            next.bump_logical();
+        } else if max_phys == next.physical_ms {
+            next.bump_logical();
         } else if max_phys == remote.physical_ms {
-            self.physical_ms = max_phys;
-            self.logical = remote.logical;
-            self.bump_logical();
+            next.physical_ms = max_phys;
+            next.logical = remote.logical;
+            next.bump_logical();
         } else {
-            self.physical_ms = max_phys;
-            self.logical = 0;
+            next.physical_ms = max_phys;
+            next.logical = 0;
         }
+        if next.physical_ms > max_phys && next.physical_ms > ceiling {
+            // Only a logical overflow moves physical time past `max_phys`.
+            return Err(SyncError::ClockDrift {
+                remote_ms: next.physical_ms,
+                local_ms: wall_ms,
+                max_drift_ms: self.max_drift_ms,
+            });
+        }
+        *self = next;
         Ok(self.current())
     }
 
@@ -280,5 +300,68 @@ mod tests {
         };
         let err = c.observe(&remote, 1000).unwrap_err();
         assert_eq!(err.code(), "ClockDrift");
+    }
+
+    #[test]
+    fn logical_overflow_never_issues_a_stamp_past_the_drift_bound() {
+        let wall = 1_000;
+        let drift = 1_000;
+        let ceiling = wall + drift;
+
+        // Remote at the drift ceiling with a saturated logical counter:
+        // merging it would overflow into physical_ms = ceiling + 1, which a
+        // peer at the same wall time rejects. Refuse it and keep the clock.
+        let mut c = HybridClock::new(dev(1)).with_max_drift_ms(drift);
+        let before = c.tick(wall);
+        let saturated = Hlc {
+            physical_ms: ceiling,
+            logical: u32::MAX,
+            device_id: dev(2),
+        };
+        let err = c.observe(&saturated, wall).unwrap_err();
+        assert_eq!(err.code(), "ClockDrift");
+        assert_eq!(c.current(), before, "clock unchanged on error");
+
+        // One below saturation merges to (ceiling, u32::MAX): still within
+        // the bound, so it is accepted.
+        let nearly = Hlc {
+            logical: u32::MAX - 1,
+            ..saturated
+        };
+        let out = c.clone().observe(&nearly, wall).unwrap();
+        assert_eq!((out.physical_ms, out.logical), (ceiling, u32::MAX));
+
+        // Same when the local clock itself sits at the ceiling.
+        let mut at_ceiling = HybridClock::resume(
+            dev(1),
+            Hlc {
+                physical_ms: ceiling,
+                logical: 7,
+                device_id: dev(1),
+            },
+        )
+        .with_max_drift_ms(drift);
+        assert!(at_ceiling.observe(&saturated, wall).is_err());
+
+        // Every stamp observe() returns passes the drift check of a peer at
+        // the same wall time, including when overflow advanced physical time.
+        for (phys, logical) in [
+            (ceiling, u32::MAX - 2),
+            (ceiling - 1, u32::MAX),
+            (wall, u32::MAX),
+        ] {
+            let mut c = HybridClock::new(dev(1)).with_max_drift_ms(drift);
+            let remote = Hlc {
+                physical_ms: phys,
+                logical,
+                device_id: dev(2),
+            };
+            let out = c.observe(&remote, wall).unwrap();
+            assert!(out > remote, "{phys}/{logical}");
+            assert!(out.physical_ms <= ceiling, "{phys}/{logical}: {out:?}");
+            let mut peer = HybridClock::new(dev(3)).with_max_drift_ms(drift);
+            peer.observe(&out, wall)
+                .unwrap_or_else(|e| panic!("{phys}/{logical}: peer rejected {out:?}: {e}"));
+        }
     }
 }
