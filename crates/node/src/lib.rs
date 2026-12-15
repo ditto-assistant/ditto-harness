@@ -6,6 +6,8 @@
 //! keeping the surface small and honest while the Rust core stays the source
 //! of truth.
 
+pub mod sovereign_sync;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -607,6 +609,31 @@ impl Harness {
     pub async fn seed_user(&self, uid: String) -> Result<()> {
         let store = Arc::clone(&self.store);
         store.db().upsert_user(&uid).await.map_err(js_err)
+    }
+
+    /// Applies Sovereign Memory sync ops (JSON, as returned by
+    /// `openSyncBatch` or built locally) to this database in one
+    /// transaction, using the deterministic CRDT rules and the sibling
+    /// `_sync_state` table. Returns `{ applied, stale, linksMaterialized,
+    /// linksRemoved, linksPending }`.
+    #[napi]
+    pub async fn apply_sync_ops(&self, ops: Vec<Value>) -> Result<Value> {
+        let ops: Vec<ditto_harness::sync::SyncOp> = ops
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| serde_json::from_value(v).map_err(|e| js_err(format!("ops[{i}]: {e}"))))
+            .collect::<Result<_>>()?;
+        let store = Arc::clone(&self.store);
+        let report = store.db().apply_sync_ops(&ops).await.map_err(js_err)?;
+        to_json(&report)
+    }
+
+    /// Lists this user's `_sync_state` rows (HLC metadata per synced row).
+    #[napi]
+    pub async fn sync_state_rows(&self, uid: String) -> Result<Value> {
+        let store = Arc::clone(&self.store);
+        let rows = store.db().sync_state_rows(&uid).await.map_err(js_err)?;
+        to_json(&rows)
     }
 
     /// Saves or upserts one memory pair or channel message from a JSON object

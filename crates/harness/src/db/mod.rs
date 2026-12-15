@@ -5,7 +5,10 @@
 //! dialect.
 //!
 //! Schema mapping decisions:
-//! - `UUID` PKs -> `TEXT`, uuid v4 generated in Rust ([`new_row_id`]).
+//! - `UUID` PKs -> `TEXT`. `memory_pairs.id` and `subjects.id` are
+//!   deterministic UUIDv5s over their natural keys
+//!   ([`crate::sync::ids`]) so offline devices converge; other ids are uuid
+//!   v4 ([`new_row_id`]). Rows created before v5 ids keep their v4 id.
 //! - `BIGSERIAL` -> `INTEGER PRIMARY KEY AUTOINCREMENT`.
 //! - `TIMESTAMPTZ` -> `TEXT`, UTC RFC3339 via [`format_timestamp`] (fixed
 //!   microsecond precision so lexicographic ordering matches time ordering).
@@ -115,6 +118,25 @@ pub const SCHEMA_STATEMENTS: &[&str] = &[
         ON subject_memory_pair_links (user_id, kg_id)",
     "CREATE INDEX IF NOT EXISTS idx_retrieval_events_user_created
         ON retrieval_events (user_id, created_at DESC)",
+    // Sovereign Memory sync metadata (see `crate::sync`). A sibling table, so
+    // the harness's query SQL over the base tables is unchanged. One row per
+    // synced row: the winning add/upsert HLC, the highest tombstone HLC, the
+    // same-HLC tie-break digest, and (for links) the natural-key payload.
+    // `retrieval_events` never gets rows here: it is device-local.
+    "CREATE TABLE IF NOT EXISTS _sync_state (
+        table_name TEXT NOT NULL,
+        row_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        hlc TEXT,
+        deleted_at_hlc TEXT,
+        value_digest TEXT,
+        payload TEXT,
+        schema_ver INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY (table_name, row_id)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_sync_state_user_table
+        ON _sync_state (user_id, table_name)",
 ];
 
 /// Handle to a Turso database with the harness schema applied.
@@ -210,8 +232,12 @@ impl Db {
             RETURNING {}",
             MEMORY_PAIR_COLUMNS
         );
+        // Deterministic UUIDv5 over (user_id, firestore_pair_id) so every
+        // device mints the same row id; an existing row keeps its id.
+        let row_id =
+            crate::sync::ids::memory_pair_row_id(&params.user_id, &params.firestore_pair_id);
         let args = vec![
-            turso::Value::Text(new_row_id()),
+            turso::Value::Text(row_id),
             turso::Value::Text(params.firestore_pair_id),
             turso::Value::Text(params.user_id),
             turso::Value::Text(params.kg_id),
@@ -240,30 +266,72 @@ impl Db {
         }
     }
 
-    /// Upserts on (user_id, kg_id, subject_text).
-    /// On conflict: COALESCE non-empty description, OR the key flag, COALESCE
-    /// embedding, refresh updated_at. Returns the stored row.
+    /// Upserts a subject identified by `(user_id, kg_id, canonical(subject_text))`.
+    ///
+    /// New rows get the deterministic UUIDv5 from
+    /// [`crate::sync::ids::subject_row_id`]. An existing row (matched by that
+    /// id, or by the exact `(user_id, kg_id, subject_text)` for rows that
+    /// predate v5 ids) is updated in place and keeps its stored spelling:
+    /// COALESCE non-empty description, OR the key flag, COALESCE embedding,
+    /// refresh updated_at. Returns the stored row.
     pub async fn upsert_subject(&self, params: UpsertSubjectParams) -> Result<SubjectRow> {
-        let sql = "INSERT INTO subjects (
-                id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (user_id, kg_id, subject_text) DO UPDATE SET
-                description_text = COALESCE(excluded.description_text, description_text),
-                is_key_subject = (is_key_subject OR excluded.is_key_subject),
-                embedding = COALESCE(excluded.embedding, embedding),
-                updated_at = ?
-            RETURNING id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding";
-        let args = vec![
-            turso::Value::Text(new_row_id()),
-            turso::Value::Text(params.user_id),
-            turso::Value::Text(params.kg_id),
-            turso::Value::Text(params.subject_text),
-            text_or_null(&params.description_text),
-            turso::Value::Integer(params.is_key_subject as i64),
-            embedding_or_null(params.embedding.as_deref())?,
-            turso::Value::Text(format_timestamp(chrono::Utc::now())),
-        ];
-        let mut rows = self.connection()?.query(sql, args).await?;
+        let conn = self.connection()?;
+        let det_id =
+            crate::sync::ids::subject_row_id(&params.user_id, &params.kg_id, &params.subject_text);
+        let now = format_timestamp(chrono::Utc::now());
+        let existing = resolve_subject_id(
+            &conn,
+            &det_id,
+            &params.user_id,
+            &params.kg_id,
+            &params.subject_text,
+        )
+        .await?;
+        let mut rows = match existing {
+            Some(id) => {
+                conn.query(
+                    "UPDATE subjects SET
+                        description_text = COALESCE(?, description_text),
+                        is_key_subject = (is_key_subject OR ?),
+                        embedding = COALESCE(?, embedding),
+                        updated_at = ?
+                    WHERE id = ?
+                    RETURNING id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding",
+                    vec![
+                        text_or_null(&params.description_text),
+                        turso::Value::Integer(params.is_key_subject as i64),
+                        embedding_or_null(params.embedding.as_deref())?,
+                        turso::Value::Text(now),
+                        turso::Value::Text(id),
+                    ],
+                )
+                .await?
+            }
+            None => {
+                conn.query(
+                    "INSERT INTO subjects (
+                        id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (user_id, kg_id, subject_text) DO UPDATE SET
+                        description_text = COALESCE(excluded.description_text, description_text),
+                        is_key_subject = (is_key_subject OR excluded.is_key_subject),
+                        embedding = COALESCE(excluded.embedding, embedding),
+                        updated_at = ?
+                    RETURNING id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding",
+                    vec![
+                        turso::Value::Text(det_id),
+                        turso::Value::Text(params.user_id),
+                        turso::Value::Text(params.kg_id),
+                        turso::Value::Text(params.subject_text),
+                        text_or_null(&params.description_text),
+                        turso::Value::Integer(params.is_key_subject as i64),
+                        embedding_or_null(params.embedding.as_deref())?,
+                        turso::Value::Text(now),
+                    ],
+                )
+                .await?
+            }
+        };
         match rows.next().await? {
             Some(row) => decode_subject_row(&row, false),
             None => Err(Error::Other("upsert_subject returned no row".to_string())),
@@ -577,8 +645,47 @@ fn push_not_in_clause(
     args.extend(ids.iter().map(|id| turso::Value::Text(id.clone())));
 }
 
+/// Finds the local row id of a subject: first by its deterministic id, then
+/// by the exact `(user_id, kg_id, subject_text)` (rows that predate v5 ids).
+pub(crate) async fn resolve_subject_id(
+    conn: &turso::Connection,
+    det_id: &str,
+    user_id: &str,
+    kg_id: &str,
+    subject_text: &str,
+) -> Result<Option<String>> {
+    {
+        let mut rows = conn
+            .query(
+                "SELECT id FROM subjects WHERE id = ? AND user_id = ?",
+                (
+                    turso::Value::Text(det_id.to_string()),
+                    turso::Value::Text(user_id.to_string()),
+                ),
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            return Ok(Some(get_text(&row, 0)?));
+        }
+    }
+    let mut rows = conn
+        .query(
+            "SELECT id FROM subjects WHERE user_id = ? AND kg_id = ? AND subject_text = ?",
+            (
+                turso::Value::Text(user_id.to_string()),
+                turso::Value::Text(kg_id.to_string()),
+                turso::Value::Text(subject_text.to_string()),
+            ),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(get_text(&row, 0)?)),
+        None => Ok(None),
+    }
+}
+
 /// `NULLIF(arg, '')` equivalent: empty strings are stored as NULL.
-fn text_or_null(s: &str) -> turso::Value {
+pub(crate) fn text_or_null(s: &str) -> turso::Value {
     if s.is_empty() {
         turso::Value::Null
     } else {
@@ -588,7 +695,7 @@ fn text_or_null(s: &str) -> turso::Value {
 
 /// `None`/empty embeddings bind as NULL; non-empty ones must be
 /// [`EMBEDDING_DIMS`] long (a dimension mismatch is an error).
-fn embedding_or_null(v: Option<&[f32]>) -> Result<turso::Value> {
+pub(crate) fn embedding_or_null(v: Option<&[f32]>) -> Result<turso::Value> {
     match v {
         None | Some([]) => Ok(turso::Value::Null),
         Some(e) if e.len() != EMBEDDING_DIMS => Err(Error::InvalidArgument(format!(
@@ -614,14 +721,14 @@ fn column_error(idx: usize, want: &str, got: &turso::Value) -> Error {
     Error::Other(format!("column {idx}: expected {want}, got {got:?}"))
 }
 
-fn get_text(row: &turso::Row, idx: usize) -> Result<String> {
+pub(crate) fn get_text(row: &turso::Row, idx: usize) -> Result<String> {
     match row.get_value(idx)? {
         turso::Value::Text(s) => Ok(s),
         other => Err(column_error(idx, "text", &other)),
     }
 }
 
-fn get_opt_text(row: &turso::Row, idx: usize) -> Result<Option<String>> {
+pub(crate) fn get_opt_text(row: &turso::Row, idx: usize) -> Result<Option<String>> {
     match row.get_value(idx)? {
         turso::Value::Null => Ok(None),
         turso::Value::Text(s) => Ok(Some(s)),
@@ -637,7 +744,7 @@ fn get_opt_i64(row: &turso::Row, idx: usize) -> Result<Option<i64>> {
     }
 }
 
-fn get_i64(row: &turso::Row, idx: usize) -> Result<i64> {
+pub(crate) fn get_i64(row: &turso::Row, idx: usize) -> Result<i64> {
     match row.get_value(idx)? {
         turso::Value::Integer(v) => Ok(v),
         other => Err(column_error(idx, "integer", &other)),
@@ -652,7 +759,7 @@ fn get_f64(row: &turso::Row, idx: usize) -> Result<f64> {
     }
 }
 
-fn get_opt_embedding(row: &turso::Row, idx: usize) -> Result<Option<Vec<f32>>> {
+pub(crate) fn get_opt_embedding(row: &turso::Row, idx: usize) -> Result<Option<Vec<f32>>> {
     match row.get_value(idx)? {
         turso::Value::Null => Ok(None),
         turso::Value::Blob(b) => Ok(Some(decode_f32_blob(&b))),

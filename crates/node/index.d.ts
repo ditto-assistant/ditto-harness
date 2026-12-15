@@ -23,6 +23,16 @@ export declare class Harness {
   /** Creates the user row if it does not exist (idempotent). */
   seedUser(uid: string): Promise<void>
   /**
+   * Applies Sovereign Memory sync ops (JSON, as returned by
+   * `openSyncBatch` or built locally) to this database in one
+   * transaction, using the deterministic CRDT rules and the sibling
+   * `_sync_state` table. Returns `{ applied, stale, linksMaterialized,
+   * linksRemoved, linksPending }`.
+   */
+  applySyncOps(ops: Array<any>): Promise<any>
+  /** Lists this user's `_sync_state` rows (HLC metadata per synced row). */
+  syncStateRows(uid: string): Promise<any>
+  /**
    * Saves or upserts one memory pair or channel message from a JSON object
    * (camelCase keys: `userId`, `prompt`, `response`, plus optional `id`,
    * `kgId`, `title`, `summary`, `sessionId`, `source`, `sourceContext`,
@@ -106,6 +116,26 @@ export interface ChatTurnResult {
   totalTokens?: number
 }
 
+/**
+ * Checks an SEV-SNP attestation report's launch measurement against an
+ * allowlist, rejects debug policy, and requires `REPORT_DATA` to bind the
+ * broker HPKE key (and `nonce`, when given). Does NOT verify the report
+ * signature or AMD certificate chain; verify those first.
+ */
+export declare function checkSnpReport(report: Buffer, allowedMeasurements: Array<Buffer>, brokerPublicKey: Buffer, nonce?: Buffer | undefined | null): SnpReportCheck
+
+/**
+ * Recovers the secret from at least `threshold` shares of one split.
+ * Throws on fewer than `threshold` shares.
+ */
+export declare function combineMpcShares(shares: Array<MpcShare>): Buffer
+
+/** `namespace_id = HMAC-SHA256(metaKey, kgId)` (32 bytes). */
+export declare function deriveNamespaceId(metaKey: Buffer, kgId: string): Buffer
+
+/** Generates a device id, an Ed25519 signing key, and an X25519 KEM key. */
+export declare function generateSyncDeviceKeys(): SyncDeviceKeys
+
 /** Returns the ditto-harness crate version. */
 export declare function harnessVersion(): string
 
@@ -125,6 +155,20 @@ export interface LocalModelManifestValidation {
   errors: Array<string>
   /** Parsed manifest JSON when valid (or when JSON deserialized before semantic checks). */
   manifest?: any
+}
+
+/**
+ * Deterministically merges ops into a CRDT replica (LWW-Element-Set for
+ * memory pairs and subjects, LWW-2P-Set for links). Pure: no database.
+ */
+export declare function mergeSyncOps(state: any | undefined | null, ops: Array<any>): MergeSyncOpsResult
+
+/** Result of `mergeSyncOps`. */
+export interface MergeSyncOpsResult {
+  /** Full CRDT replica state (pass back as `state` next time). */
+  state: any
+  /** Visible rows `{ memoryPairs, subjects, links }`. */
+  view: any
 }
 
 /**
@@ -186,6 +230,25 @@ export interface ModelOptions {
   refine?: boolean
 }
 
+/** One Shamir share. */
+export interface MpcShare {
+  setId: Buffer
+  index: number
+  threshold: number
+  /** Secret share bytes. */
+  data: Buffer
+}
+
+/** Binding context for sealed shares. */
+export interface MpcShareContext {
+  userId: string
+  purpose: string
+  brokerId: string
+}
+
+/** Opens a sealed share with the broker's X25519 private key. */
+export declare function openMpcShare(sealed: SealedMpcShare, brokerPrivateKey: Buffer, context: MpcShareContext): MpcShare
+
 /** Options for [`Harness::open`]. */
 export interface OpenOptions {
   /**
@@ -233,6 +296,47 @@ export interface OpenOptions {
   contextModelArtifactPath?: string
 }
 
+/**
+ * Verifies (roster, signature, chain order, AEAD, padding, `prev_env_hash`)
+ * and decrypts the next envelope from one sender. Throws with a stable code
+ * prefix: `SyncChainGap`, `SyncReplay`, `UnknownDevice`, `RevokedDevice`,
+ * `BadSignature`, `AeadFailure`, `ContextMismatch`, `RosterInvalid`, ...
+ */
+export declare function openSyncBatch(input: OpenSyncBatchInput): OpenSyncBatchResult
+
+/** Input for [`open_sync_batch`]. */
+export interface OpenSyncBatchInput {
+  envelope: Buffer
+  /** Authenticated user; the envelope must be for this user. */
+  userId: string
+  namespaceId: Buffer
+  epoch: number
+  /** Sending device id (hex): selects the receiver chain. */
+  deviceId: string
+  /** `EK[ns, epoch]`; required for the first envelope of a chain. */
+  epochKey?: Buffer
+  /** Receiver chain state for this sender from the previous call. */
+  chainState?: Buffer
+  /** Root identity Ed25519 public key (trust anchor for the roster). */
+  rootPublicKey: Buffer
+  /** Full roster chain (JSON entries from genesis). */
+  roster: Array<any>
+  /** Previously verified roster head `{ entrySeq, entryHash }`. */
+  rosterPin?: any
+}
+
+/** Result of [`open_sync_batch`]. */
+export interface OpenSyncBatchResult {
+  seq: number
+  table: string
+  opKind: string
+  hlc: any
+  ops: Array<any>
+  envelopeHash: Buffer
+  /** Updated receiver chain state (secret; persist it). */
+  chainState: Buffer
+}
+
 /** Options for [`Harness::prepare`]. */
 export interface PrepareOptions {
   /** Optional knowledge graph id; empty derives `user_memories_<uid>`. */
@@ -258,6 +362,65 @@ export interface PrepareOptions {
    * (default true).
    */
   includeMemoryTools?: boolean
+}
+
+/** A share HPKE-sealed to one broker. */
+export interface SealedMpcShare {
+  brokerId: string
+  setId: Buffer
+  index: number
+  threshold: number
+  enc: Buffer
+  ciphertext: Buffer
+}
+
+/**
+ * HPKE-seals a share to a broker's X25519 public key (RFC 9180 base mode,
+ * DHKEM(X25519, HKDF-SHA256) / HKDF-SHA256 / AES-256-GCM).
+ */
+export declare function sealMpcShare(share: MpcShare, brokerPublicKey: Buffer, context: MpcShareContext): SealedMpcShare
+
+/**
+ * Seals a batch of sync ops into the next `dse1` envelope of this device's
+ * chain (zstd + bucket padding, ratcheted AES-256-GCM, Ed25519 signature,
+ * `prev_env_hash` chaining).
+ */
+export declare function sealSyncBatch(input: SealSyncBatchInput): SealSyncBatchResult
+
+/** Input for [`seal_sync_batch`]. */
+export interface SealSyncBatchInput {
+  userId: string
+  /** 32-byte opaque namespace id ([`derive_namespace_id`]). */
+  namespaceId: Buffer
+  epoch: number
+  /** Sending device id (hex). */
+  deviceId: string
+  /** Device Ed25519 seed. */
+  signingKey: Buffer
+  /** `EK[ns, epoch]`; required for the first envelope of a chain. */
+  epochKey?: Buffer
+  /** Sender chain state returned by the previous call. */
+  chainState?: Buffer
+  /**
+   * `"memory_pairs"`, `"subjects"`, `"subject_memory_pair_links"`, or
+   * `"tombstones"`.
+   */
+  table: string
+  /** `"delta_batch"` (default) or `"tombstone"`. */
+  opKind?: string
+  /** Batch HLC `{ physicalMs, logical, deviceId }`. */
+  hlc: any
+  ops: Array<any>
+}
+
+/** Result of [`seal_sync_batch`]. */
+export interface SealSyncBatchResult {
+  /** Canonical CBOR `dse1` envelope for the relay. */
+  envelope: Buffer
+  envelopeHash: Buffer
+  seq: number
+  /** Updated sender chain state (secret; persist it, discard the old one). */
+  chainState: Buffer
 }
 
 /**
@@ -290,6 +453,67 @@ export interface SearchOptions {
   excludePairIds?: Array<string>
 }
 
+/** Builds and signs the next roster entry; returns its JSON form. */
+export declare function signRosterEntry(input: SignRosterEntryInput): any
+
+/** Input for [`sign_roster_entry`]. */
+export interface SignRosterEntryInput {
+  userId: string
+  /** The current roster head entry (omit for the genesis entry). */
+  prev?: any
+  /** `"ADD"` or `"REVOKE"`. */
+  action: string
+  deviceId: string
+  signPublicKey: Buffer
+  kemPublicKey: Buffer
+  epoch: number
+  /** `"root"`, or the hex device id of the active signing device. */
+  signer: string
+  /** Ed25519 seed of the signer (root identity key or device key). */
+  signerKey: Buffer
+}
+
+/** Fields of an accepted SEV-SNP report. */
+export interface SnpReportCheck {
+  version: number
+  measurement: Buffer
+  reportData: Buffer
+}
+
+/**
+ * Splits `secret` into `total` GF(256) Shamir shares, any `threshold` of
+ * which recover it (`2 <= threshold <= total <= 16`).
+ */
+export declare function splitMpcShares(secret: Buffer, threshold: number, total: number): Array<MpcShare>
+
+/**
+ * Fresh device key material for enrollment. Store the private halves in
+ * the OS keystore; publish `deviceId`, `signPublicKey` and `kemPublicKey`
+ * in a roster entry.
+ */
+export interface SyncDeviceKeys {
+  /** 32 hex chars. */
+  deviceId: string
+  /** Ed25519 seed (secret). */
+  signingKey: Buffer
+  signPublicKey: Buffer
+  /** X25519 private key (secret). */
+  kemPrivateKey: Buffer
+  kemPublicKey: Buffer
+}
+
+/** Deterministic `memory_pairs.id` (UUIDv5 over `userId \0 firestorePairId`). */
+export declare function syncMemoryPairRowId(userId: string, firestorePairId: string): string
+
+/**
+ * Ed25519 public key for a 32-byte signing seed (e.g. the root identity
+ * key the client derives from its local root key).
+ */
+export declare function syncSigningPublicKey(signingKey: Buffer): Buffer
+
+/** Deterministic `subjects.id` (UUIDv5 over `userId \0 kgId \0 canonical(subjectText)`). */
+export declare function syncSubjectRowId(userId: string, kgId: string, subjectText: string): string
+
 /**
  * Parses and validates a `LocalModelManifest` JSON string without throwing on
  * schema or policy violations; inspect `valid` and `errors`.
@@ -302,3 +526,11 @@ export declare function validateLocalModelManifest(manifestJson: string): LocalM
  * GGUF/MLX weights do not block the Node.js event loop.
  */
 export declare function verifyLocalModelArtifact(manifestPath: string, artifactPath: string): Promise<ArtifactVerificationResult>
+
+/**
+ * Verifies the signed append-only device roster from genesis. Returns
+ * `{ userId, devices: { [deviceId]: {...} }, head: { entrySeq, entryHash } }`;
+ * persist `head` and pass it back as `pin` to detect truncation. Throws
+ * `RosterInvalid: ...` on any ghost, forged, reordered or truncated entry.
+ */
+export declare function verifyRosterChain(userId: string, rootPublicKey: Buffer, entries: Array<any>, pin?: any | undefined | null): any

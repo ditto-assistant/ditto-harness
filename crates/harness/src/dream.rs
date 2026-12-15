@@ -349,10 +349,35 @@ impl Dreamer {
             }
         }
 
-        // Insert; UNIQUE(user_id, kg_id, subject_text) backstops exact dups.
-        let new_id = db::new_row_id();
-        let mut rows = db
-            .connection()?
+        // A subject with the same canonical identity (deterministic id) or
+        // exact name may already exist below the embedding merge threshold:
+        // fold into it rather than minting a colliding id.
+        let new_id = crate::sync::ids::subject_row_id(user_id, kg_id, &subject.name);
+        let conn = db.connection()?;
+        if let Some(existing) =
+            db::resolve_subject_id(&conn, &new_id, user_id, kg_id, &subject.name).await?
+        {
+            conn.execute(
+                "UPDATE subjects SET
+                    description_text = COALESCE(NULLIF(description_text, ''), NULLIF(?, '')),
+                    embedding = COALESCE(embedding, ?),
+                    updated_at = ?
+                 WHERE id = ?",
+                vec![
+                    turso::Value::Text(subject.description.clone()),
+                    turso::Value::Blob(db::encode_f32_blob(&embedding)),
+                    turso::Value::Text(now_text()),
+                    turso::Value::Text(existing.clone()),
+                ],
+            )
+            .await?;
+            report.subjects_merged += 1;
+            return Ok(existing);
+        }
+
+        // Insert with the deterministic id; UNIQUE(user_id, kg_id,
+        // subject_text) still backstops a concurrent exact duplicate.
+        let mut rows = conn
             .query(
                 "INSERT INTO subjects (id, user_id, kg_id, subject_text, description_text, is_key_subject, embedding, updated_at)
                  VALUES (?, ?, ?, ?, NULLIF(?, ''), 0, ?, ?)
