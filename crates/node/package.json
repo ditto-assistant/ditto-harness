@@ -29,7 +29,8 @@
   "scripts": {
     "build": "napi build --platform --release",
     "build:debug": "napi build --platform",
-    "smoke": "node smoke.mjs"
+    "smoke": "node smoke.mjs",
+    "smoke:sync": "node sync-smoke.mjs"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.0.0"

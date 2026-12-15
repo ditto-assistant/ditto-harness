@@ -11,6 +11,7 @@ pub mod local_models;
 pub mod memory;
 pub mod models;
 pub mod retrieval;
+pub mod sync;
 pub mod types;
 
 pub use types::*;

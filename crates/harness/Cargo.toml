@@ -21,6 +21,16 @@ reqwest = { workspace = true }
 http = { workspace = true }
 futures = { workspace = true }
 sha2 = { workspace = true }
+aes-gcm = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+ed25519-dalek = { workspace = true }
+hpke = { workspace = true }
+rand_core = { workspace = true }
+ciborium = { workspace = true }
+zstd = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

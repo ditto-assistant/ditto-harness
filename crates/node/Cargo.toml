@@ -18,6 +18,8 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 
 [build-dependencies]
 napi-build = { workspace = true }
